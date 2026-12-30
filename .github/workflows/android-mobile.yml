@@ -1,0 +1,137 @@
+name: Build Canadian IPTV Mobile APK
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Prepare signing keystore
+        id: keystore
+        if: github.event_name != 'pull_request'
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASS_SECRET: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS_SECRET: ${{ secrets.KEY_ALIAS }}
+        run: |
+          KEYSTORE_OUT="$RUNNER_TEMP/keystore.p12"
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PASS_SECRET" ] && [ -n "$KEY_ALIAS_SECRET" ]; then
+            echo "$KEYSTORE_B64" | base64 --decode > "$KEYSTORE_OUT"
+            echo "KEYSTORE_PATH=$KEYSTORE_OUT" >> "$GITHUB_ENV"
+            echo "KEYSTORE_PASSWORD=$KEYSTORE_PASS_SECRET" >> "$GITHUB_ENV"
+            echo "KEY_ALIAS=$KEY_ALIAS_SECRET" >> "$GITHUB_ENV"
+            echo "signing_mode=secret" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::KEYSTORE secrets are not set on this repository; generating a bootstrap PKCS12 keystore."
+            keytool -genkeypair -v \
+              -keystore "$KEYSTORE_OUT" \
+              -storetype PKCS12 \
+              -alias canadianiptvmobile \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 3650 \
+              -storepass "canadianiptvmobile" \
+              -keypass "canadianiptvmobile" \
+              -dname "CN=Canadian IPTV Mobile,O=Canadian IPTV"
+            echo "KEYSTORE_PATH=$KEYSTORE_OUT" >> "$GITHUB_ENV"
+            echo "KEYSTORE_PASSWORD=canadianiptvmobile" >> "$GITHUB_ENV"
+            echo "KEY_ALIAS=canadianiptvmobile" >> "$GITHUB_ENV"
+            echo "signing_mode=bootstrap" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Build Debug APK (PR check)
+        if: github.event_name == 'pull_request'
+        run: gradle assembleDebug --no-daemon
+
+      - name: Build Signed Release APK
+        if: github.event_name != 'pull_request'
+        env:
+          GITHUB_RUN_NUMBER: ${{ github.run_number }}
+        run: gradle assembleRelease --no-daemon
+
+      - name: Stage release artifacts and version.json
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        env:
+          RUN_NUM: ${{ github.run_number }}
+          REPO: ${{ github.repository }}
+          COMMIT_MSG: ${{ github.event.head_commit.message }}
+          SIGNING_MODE: ${{ steps.keystore.outputs.signing_mode }}
+        run: |
+          mkdir -p release_out
+          APK_SRC="app/build/outputs/apk/release/app-release.apk"
+          APK_DST="release_out/Canadian-IPTV-Mobile-release.apk"
+          cp "$APK_SRC" "$APK_DST"
+
+          TAG="v0.1.${RUN_NUM}"
+          VER_NAME="0.1.${RUN_NUM}"
+          SIZE=$(stat -c%s "$APK_DST")
+          SHA=$(sha256sum "$APK_DST" | awk '{print $1}')
+          APK_URL="https://github.com/${REPO}/releases/download/${TAG}/Canadian-IPTV-Mobile-release.apk"
+
+          python3 - <<PY
+          import json, os
+          notes = os.environ.get("COMMIT_MSG", "").strip()
+          if os.environ.get("SIGNING_MODE") == "bootstrap":
+              notes += ("\n\n" if notes else "") + "Signed with bootstrap key (configure KEYSTORE_BASE64/PASSWORD/ALIAS secrets for persistent update signatures)."
+          data = {
+              "versionCode": int(os.environ["RUN_NUM"]),
+              "versionName": f"0.1.{os.environ['RUN_NUM']}",
+              "tagName": f"v0.1.{os.environ['RUN_NUM']}",
+              "apkUrl": f"https://github.com/{os.environ['REPO']}/releases/download/v0.1.{os.environ['RUN_NUM']}/Canadian-IPTV-Mobile-release.apk",
+              "size": int(os.path.getsize("release_out/Canadian-IPTV-Mobile-release.apk")),
+              "sha256": "${SHA}",
+              "notes": notes
+          }
+          with open("release_out/version.json", "w") as f:
+              json.dump(data, f, indent=2)
+          PY
+
+      - name: Upload APK artifact
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Canadian-IPTV-Mobile-release
+          path: release_out/Canadian-IPTV-Mobile-release.apk
+
+      - name: Publish GitHub Release
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v0.1.${{ github.run_number }}
+          name: Canadian IPTV Mobile v0.1.${{ github.run_number }}
+          files: |
+            release_out/Canadian-IPTV-Mobile-release.apk
+            release_out/version.json
+          body: |
+            Mobile & tablet Android release of Canadian IPTV (`ca.canadianiptv.mobile`).
+
+            - Portrait 16:9 docked video player + seamless landscape fullscreen toggle
+            - Bottom navigation bar (`Home`, `Guide`, `Free TV`, `VOD`, `My List`) + Top bar (`Search`, `Sources`, `Settings`)
+            - Movies & TV Shows poster grid with 7 sorting options, ratings, watch progress & Series seasons
+            - Free TV & FAST with Open Sources startup notice, Country -> Language drill-down menus, and stream Health Monitor
+            - Compatible JSON Backup/Restore sync (Android TV, Tizen, Mobile) + In-app GitHub Releases auto-updater
