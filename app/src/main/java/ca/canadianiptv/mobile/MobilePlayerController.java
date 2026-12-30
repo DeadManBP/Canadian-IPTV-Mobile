@@ -20,6 +20,7 @@ import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.LayoutInflater;
 import android.view.View;
+import android.view.Window;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
@@ -27,6 +28,11 @@ import android.widget.LinearLayout;
 import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsCompat;
+import androidx.core.view.WindowInsetsControllerCompat;
 import androidx.media3.common.C;
 import androidx.media3.common.Format;
 import androidx.media3.common.MediaItem;
@@ -103,6 +109,10 @@ final class MobilePlayerController {
     private final AtomicLong lastCallbackFrameAt = new AtomicLong(0L);
     private final AtomicInteger callbackFrameCount = new AtomicInteger(0);
     private Runnable overlayRebuilder;
+    private int cutoutLeft = 0;
+    private int cutoutTop = 0;
+    private int cutoutRight = 0;
+    private int cutoutBottom = 0;
 
     MobilePlayerController(Activity activity, FrameLayout slotContainer, MobileCatalogEngine engine, Host host) {
         this.activity = activity;
@@ -123,6 +133,7 @@ final class MobilePlayerController {
             ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
             : ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
         applySystemUiAndWindowFlags();
+        applyPlayerSafeInsets();
         host.onLayoutStateChanged(true, fullscreenMode);
         if (overlayRebuilder != null) overlayRebuilder.run();
     }
@@ -137,6 +148,7 @@ final class MobilePlayerController {
         if (landscape != fullscreenMode) {
             fullscreenMode = landscape;
             applySystemUiAndWindowFlags();
+            applyPlayerSafeInsets();
             host.onLayoutStateChanged(true, fullscreenMode);
             if (overlayRebuilder != null) overlayRebuilder.run();
         }
@@ -157,7 +169,7 @@ final class MobilePlayerController {
         slotContainer.setVisibility(View.GONE);
         activity.setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
         activity.getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        activity.getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_VISIBLE);
+        applySystemUiAndWindowFlags();
         host.onLayoutStateChanged(false, false);
     }
 
@@ -242,6 +254,16 @@ final class MobilePlayerController {
 
         buildTouchOverlay(frame, player, title, url, isVod, expectedDurMs, prefs);
 
+        ViewCompat.setOnApplyWindowInsetsListener(frame, (v, insets) -> {
+            Insets cutout = insets.getInsets(WindowInsetsCompat.Type.displayCutout());
+            cutoutLeft = cutout.left;
+            cutoutTop = cutout.top;
+            cutoutRight = cutout.right;
+            cutoutBottom = cutout.bottom;
+            applyPlayerSafeInsets();
+            return insets;
+        });
+
         slotContainer.removeAllViews();
         slotContainer.addView(frame, new FrameLayout.LayoutParams(-1, -1));
         slotContainer.setVisibility(View.VISIBLE);
@@ -249,6 +271,8 @@ final class MobilePlayerController {
         playerOpen = true;
         activity.getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         applySystemUiAndWindowFlags();
+        applyPlayerSafeInsets();
+        ViewCompat.requestApplyInsets(frame);
         host.onLayoutStateChanged(true, fullscreenMode);
 
         // Prepare media
@@ -804,17 +828,42 @@ final class MobilePlayerController {
         };
     }
 
+    private void applyPlayerSafeInsets() {
+        int left = fullscreenMode ? cutoutLeft : 0;
+        int top = fullscreenMode ? cutoutTop : 0;
+        int right = fullscreenMode ? cutoutRight : 0;
+        int bottom = fullscreenMode ? cutoutBottom : 0;
+        if (statsHud != null && statsHud.getLayoutParams() instanceof FrameLayout.LayoutParams) {
+            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) statsHud.getLayoutParams();
+            int ml = dp(10) + left;
+            int mt = dp(10) + top;
+            int mr = dp(10) + right;
+            int mb = dp(10);
+            if (lp.leftMargin != ml || lp.topMargin != mt || lp.rightMargin != mr || lp.bottomMargin != mb) {
+                lp.setMargins(ml, mt, mr, mb);
+                statsHud.setLayoutParams(lp);
+            }
+        }
+        if (overlayView != null) {
+            if (overlayView.getPaddingLeft() != left || overlayView.getPaddingTop() != 0
+                    || overlayView.getPaddingRight() != right || overlayView.getPaddingBottom() != bottom) {
+                overlayView.setPadding(left, 0, right, bottom);
+            }
+        }
+    }
+
     private void applySystemUiAndWindowFlags() {
-        View decor = activity.getWindow().getDecorView();
+        Window window = activity.getWindow();
+        WindowInsetsControllerCompat controller = WindowCompat.getInsetsController(window, window.getDecorView());
+        if (controller == null) return;
+        controller.setAppearanceLightStatusBars(false);
+        controller.setAppearanceLightNavigationBars(false);
         if (fullscreenMode) {
-            decor.setSystemUiVisibility(View.SYSTEM_UI_FLAG_FULLSCREEN
-                | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
-                | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
-                | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-                | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
-                | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
+            controller.setSystemBarsBehavior(
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+            controller.hide(WindowInsetsCompat.Type.systemBars());
         } else {
-            decor.setSystemUiVisibility(View.SYSTEM_UI_FLAG_VISIBLE);
+            controller.show(WindowInsetsCompat.Type.systemBars());
         }
     }
 
