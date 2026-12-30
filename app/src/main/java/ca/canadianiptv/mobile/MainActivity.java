@@ -14,6 +14,7 @@ import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.text.Editable;
 import android.text.InputType;
@@ -25,6 +26,7 @@ import android.text.style.ForegroundColorSpan;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
 import android.widget.BaseAdapter;
 import android.widget.EditText;
@@ -37,6 +39,11 @@ import android.widget.ListView;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsCompat;
+import androidx.core.view.WindowInsetsControllerCompat;
 import androidx.media3.common.util.UnstableApi;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
@@ -66,9 +73,17 @@ public class MainActivity extends Activity implements MobilePlayerController.Hos
 
     private LinearLayout rootShell;
     private LinearLayout topBar;
+    private View topDiv;
     private FrameLayout playerSlot;
     private FrameLayout contentArea;
+    private View navDiv;
     private LinearLayout bottomNav;
+
+    private int insetTop = 0;
+    private int insetBottom = 0;
+    private int insetLeft = 0;
+    private int insetRight = 0;
+    private int insetImeBottom = 0;
 
     private final Map<String, View> navTabs = new LinkedHashMap<>();
     private final Map<String, View> navIndicators = new LinkedHashMap<>();
@@ -106,8 +121,7 @@ public class MainActivity extends Activity implements MobilePlayerController.Hos
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        getWindow().setStatusBarColor(ThemeDialogs.RAIL_BG);
-        getWindow().setNavigationBarColor(ThemeDialogs.RAIL_BG);
+        configureWindowEdgeToEdge();
 
         engine = new MobileCatalogEngine();
         engine.loadRecentChannels(this);
@@ -271,6 +285,28 @@ public class MainActivity extends Activity implements MobilePlayerController.Hos
     }
 
     // ---- Shell Chrome ----
+    private void configureWindowEdgeToEdge() {
+        WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
+        getWindow().setStatusBarColor(Color.TRANSPARENT);
+        getWindow().setNavigationBarColor(Color.TRANSPARENT);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            getWindow().setNavigationBarContrastEnforced(false);
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            WindowManager.LayoutParams lp = getWindow().getAttributes();
+            lp.layoutInDisplayCutoutMode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                ? WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                : WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            getWindow().setAttributes(lp);
+        }
+        WindowInsetsControllerCompat controller = WindowCompat.getInsetsController(
+            getWindow(), getWindow().getDecorView());
+        if (controller != null) {
+            controller.setAppearanceLightStatusBars(false);
+            controller.setAppearanceLightNavigationBars(false);
+        }
+    }
+
     private void buildPersistentShell() {
         rootShell = new LinearLayout(this);
         rootShell.setOrientation(LinearLayout.VERTICAL);
@@ -281,8 +317,9 @@ public class MainActivity extends Activity implements MobilePlayerController.Hos
         topBar.setOrientation(LinearLayout.HORIZONTAL);
         topBar.setGravity(Gravity.CENTER_VERTICAL);
         topBar.setBackgroundColor(ThemeDialogs.RAIL_BG);
+        topBar.setMinimumHeight(dp(52));
         topBar.setPadding(dp(14), dp(8), dp(10), dp(8));
-        rootShell.addView(topBar, new LinearLayout.LayoutParams(-1, dp(52)));
+        rootShell.addView(topBar, new LinearLayout.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         // Brand left
         LinearLayout brandCol = new LinearLayout(this);
@@ -305,7 +342,7 @@ public class MainActivity extends Activity implements MobilePlayerController.Hos
         addTopIconBtn("⇄", () -> showSection("SOURCES"));
         addTopIconBtn("⚙", () -> showSection("SETTINGS"));
 
-        View topDiv = new View(this);
+        topDiv = new View(this);
         topDiv.setBackgroundColor(ThemeDialogs.DIVIDER);
         rootShell.addView(topDiv, new LinearLayout.LayoutParams(-1, 1));
 
@@ -321,14 +358,15 @@ public class MainActivity extends Activity implements MobilePlayerController.Hos
         rootShell.addView(contentArea, new LinearLayout.LayoutParams(-1, 0, 1f));
 
         // Bottom Nav Bar
-        View navDiv = new View(this);
+        navDiv = new View(this);
         navDiv.setBackgroundColor(ThemeDialogs.DIVIDER);
         rootShell.addView(navDiv, new LinearLayout.LayoutParams(-1, 1));
 
         bottomNav = new LinearLayout(this);
         bottomNav.setOrientation(LinearLayout.HORIZONTAL);
         bottomNav.setBackgroundColor(ThemeDialogs.RAIL_BG);
-        rootShell.addView(bottomNav, new LinearLayout.LayoutParams(-1, dp(58)));
+        bottomNav.setMinimumHeight(dp(58));
+        rootShell.addView(bottomNav, new LinearLayout.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         addBottomNavTab("HOME", "⌂\nHome");
         addBottomNavTab("GUIDE", "▦\nGuide");
@@ -336,7 +374,21 @@ public class MainActivity extends Activity implements MobilePlayerController.Hos
         addBottomNavTab("VOD", "▶\nVOD");
         addBottomNavTab("FAV", "★\nMy List");
 
+        ViewCompat.setOnApplyWindowInsetsListener(rootShell, (v, windowInsets) -> {
+            Insets bars = windowInsets.getInsets(
+                WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout());
+            Insets ime = windowInsets.getInsets(WindowInsetsCompat.Type.ime());
+            insetTop = bars.top;
+            insetBottom = bars.bottom;
+            insetLeft = bars.left;
+            insetRight = bars.right;
+            insetImeBottom = ime.bottom;
+            applyShellInsets();
+            return windowInsets;
+        });
+
         setContentView(rootShell);
+        ViewCompat.requestApplyInsets(rootShell);
     }
 
     private void addTopIconBtn(String icon, Runnable onClick) {
@@ -362,11 +414,11 @@ public class MainActivity extends Activity implements MobilePlayerController.Hos
 
         TextView lbl = ThemeDialogs.text(this, text, 11, ThemeDialogs.MUTED, false);
         lbl.setGravity(Gravity.CENTER);
-        lbl.setPadding(dp(2), dp(6), dp(2), dp(4));
-        tab.addView(lbl, new LinearLayout.LayoutParams(-1, -1));
+        lbl.setPadding(dp(2), dp(6), dp(2), dp(8));
+        tab.addView(lbl, new LinearLayout.LayoutParams(-1, -2));
 
         tab.setOnClickListener(v -> showSection(id));
-        bottomNav.addView(tab, new LinearLayout.LayoutParams(0, -1, 1f));
+        bottomNav.addView(tab, new LinearLayout.LayoutParams(0, -2, 1f));
         navTabs.put(id, tab);
         navIndicators.put(id, indicator);
         navLabels.put(id, lbl);
@@ -423,29 +475,92 @@ public class MainActivity extends Activity implements MobilePlayerController.Hos
         contentArea.addView(child, new FrameLayout.LayoutParams(-1, -1));
     }
 
+    private void applyShellInsets() {
+        if (topBar == null || bottomNav == null || contentArea == null || playerSlot == null) return;
+        boolean open = player != null && player.isOpen();
+        boolean fullscreen = open && player.isFullscreen();
+
+        if (fullscreen) {
+            if (playerSlot.getPaddingLeft() != 0 || playerSlot.getPaddingTop() != 0
+                    || playerSlot.getPaddingRight() != 0 || playerSlot.getPaddingBottom() != 0) {
+                playerSlot.setPadding(0, 0, 0, 0);
+            }
+            return;
+        }
+
+        int topPadL = dp(14) + insetLeft;
+        int topPadT = dp(8) + insetTop;
+        int topPadR = dp(10) + insetRight;
+        int topPadB = dp(8);
+        int topMinH = dp(52) + insetTop;
+        if (topBar.getPaddingLeft() != topPadL || topBar.getPaddingTop() != topPadT
+                || topBar.getPaddingRight() != topPadR || topBar.getPaddingBottom() != topPadB) {
+            topBar.setPadding(topPadL, topPadT, topPadR, topPadB);
+        }
+        if (topBar.getMinimumHeight() != topMinH) {
+            topBar.setMinimumHeight(topMinH);
+        }
+
+        int botMinH = dp(58) + insetBottom;
+        if (bottomNav.getPaddingLeft() != insetLeft || bottomNav.getPaddingTop() != 0
+                || bottomNav.getPaddingRight() != insetRight || bottomNav.getPaddingBottom() != insetBottom) {
+            bottomNav.setPadding(insetLeft, 0, insetRight, insetBottom);
+        }
+        if (bottomNav.getMinimumHeight() != botMinH) {
+            bottomNav.setMinimumHeight(botMinH);
+        }
+
+        if (open) {
+            if (playerSlot.getPaddingLeft() != insetLeft || playerSlot.getPaddingTop() != 0
+                    || playerSlot.getPaddingRight() != insetRight || playerSlot.getPaddingBottom() != 0) {
+                playerSlot.setPadding(insetLeft, 0, insetRight, 0);
+            }
+        } else {
+            if (playerSlot.getPaddingLeft() != 0 || playerSlot.getPaddingTop() != 0
+                    || playerSlot.getPaddingRight() != 0 || playerSlot.getPaddingBottom() != 0) {
+                playerSlot.setPadding(0, 0, 0, 0);
+            }
+        }
+
+        int navVisibleH = bottomNav.getHeight() > 0 ? bottomNav.getHeight() : botMinH;
+        int imeExtraBottom = Math.max(0, insetImeBottom - navVisibleH);
+        if (contentArea.getPaddingLeft() != insetLeft || contentArea.getPaddingTop() != 0
+                || contentArea.getPaddingRight() != insetRight || contentArea.getPaddingBottom() != imeExtraBottom) {
+            contentArea.setPadding(insetLeft, 0, insetRight, imeExtraBottom);
+        }
+    }
+
     private void updatePlayerLayout(boolean open, boolean fullscreen) {
         if (open && fullscreen) {
             topBar.setVisibility(View.GONE);
+            if (topDiv != null) topDiv.setVisibility(View.GONE);
+            if (navDiv != null) navDiv.setVisibility(View.GONE);
             bottomNav.setVisibility(View.GONE);
             contentArea.setVisibility(View.GONE);
             playerSlot.setVisibility(View.VISIBLE);
             playerSlot.setLayoutParams(new LinearLayout.LayoutParams(-1, -1));
         } else if (open) {
             topBar.setVisibility(View.VISIBLE);
+            if (topDiv != null) topDiv.setVisibility(View.VISIBLE);
+            if (navDiv != null) navDiv.setVisibility(View.VISIBLE);
             bottomNav.setVisibility(View.VISIBLE);
             contentArea.setVisibility(View.VISIBLE);
             playerSlot.setVisibility(View.VISIBLE);
-            int w = getResources().getDisplayMetrics().widthPixels;
+            int w = Math.max(dp(200), getResources().getDisplayMetrics().widthPixels - insetLeft - insetRight);
             int h = getResources().getDisplayMetrics().heightPixels;
             int targetH = Math.min((w * 9) / 16, Math.max(dp(190), (h * 42) / 100));
             playerSlot.setLayoutParams(new LinearLayout.LayoutParams(-1, targetH));
         } else {
             topBar.setVisibility(View.VISIBLE);
+            if (topDiv != null) topDiv.setVisibility(View.VISIBLE);
+            if (navDiv != null) navDiv.setVisibility(View.VISIBLE);
             bottomNav.setVisibility(View.VISIBLE);
             contentArea.setVisibility(View.VISIBLE);
             playerSlot.setVisibility(View.GONE);
             playerSlot.setLayoutParams(new LinearLayout.LayoutParams(-1, 0));
         }
+        applyShellInsets();
+        if (rootShell != null) ViewCompat.requestApplyInsets(rootShell);
     }
 
     // ---- MobilePlayerController.Host ----
