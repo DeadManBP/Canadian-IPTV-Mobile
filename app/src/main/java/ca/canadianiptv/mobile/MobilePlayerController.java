@@ -44,12 +44,18 @@ import androidx.media3.common.TrackGroup;
 import androidx.media3.common.TrackSelectionOverride;
 import androidx.media3.common.Tracks;
 import androidx.media3.common.util.UnstableApi;
+import androidx.media3.common.audio.AudioProcessor;
+import androidx.media3.common.audio.SonicAudioProcessor;
 import androidx.media3.datasource.DefaultHttpDataSource;
 import androidx.media3.datasource.HttpDataSource;
 import androidx.media3.exoplayer.DefaultLoadControl;
 import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.analytics.AnalyticsListener;
+import androidx.media3.exoplayer.audio.AudioCapabilities;
+import androidx.media3.exoplayer.audio.AudioSink;
+import androidx.media3.exoplayer.audio.DefaultAudioSink;
+import androidx.media3.exoplayer.audio.DefaultAudioTrackBufferSizeProvider;
 import androidx.media3.exoplayer.hls.DefaultHlsExtractorFactory;
 import androidx.media3.exoplayer.hls.HlsMediaSource;
 import androidx.media3.exoplayer.mediacodec.MediaCodecInfo;
@@ -117,6 +123,7 @@ final class MobilePlayerController {
     private int liveAutoReconnectAttempts = 0;
     private String lastLiveReconnectUrl = "";
     private long livePlaySessionId = 0L;
+    private boolean safeAudioModeForUrl = false;
     private Runnable liveReconnectRunnable;
     private long sleepTimerEndAtMs = 0L;
     private String sleepTimerLabel = "";
@@ -221,6 +228,48 @@ final class MobilePlayerController {
         return false;
     }
 
+    private boolean isAudioTrackFailure(PlaybackException error) {
+        if (error == null) return false;
+        int code = error.errorCode;
+        if (code == PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED
+                || code == PlaybackException.ERROR_CODE_AUDIO_TRACK_WRITE_FAILED
+                || code == PlaybackException.ERROR_CODE_AUDIO_TRACK_OFFLOAD_INIT_FAILED
+                || code == PlaybackException.ERROR_CODE_AUDIO_TRACK_OFFLOAD_WRITE_FAILED) {
+            return true;
+        }
+        String msg = error.getMessage();
+        return msg != null && msg.contains("MediaCodecAudioRenderer");
+    }
+
+    private static final class Normalize48kAudioProcessor implements AudioProcessor {
+        private final SonicAudioProcessor sonic = new SonicAudioProcessor();
+        private boolean active = false;
+
+        @Override public AudioFormat configure(AudioFormat inputAudioFormat) throws UnhandledAudioFormatException {
+            if (inputAudioFormat != null && inputAudioFormat.encoding == C.ENCODING_PCM_16BIT
+                    && inputAudioFormat.sampleRate > 0 && inputAudioFormat.sampleRate != 48000) {
+                sonic.setOutputSampleRateHz(48000);
+                AudioFormat out = sonic.configure(inputAudioFormat);
+                active = sonic.isActive();
+                return out;
+            }
+            sonic.reset();
+            active = false;
+            return AudioFormat.NOT_SET;
+        }
+
+        @Override public boolean isActive() { return active; }
+        @Override public void queueInput(java.nio.ByteBuffer inputBuffer) { if (active) sonic.queueInput(inputBuffer); }
+        @Override public void queueEndOfStream() { if (active) sonic.queueEndOfStream(); }
+        @Override public java.nio.ByteBuffer getOutput() { return active ? sonic.getOutput() : EMPTY_BUFFER; }
+        @Override public boolean isEnded() { return !active || sonic.isEnded(); }
+        @Override public void flush() { if (active) sonic.flush(); }
+        @Override public void reset() { active = false; sonic.reset(); }
+        @Override public long getDurationAfterProcessorApplied(long durationUs) {
+            return active ? sonic.getDurationAfterProcessorApplied(durationUs) : durationUs;
+        }
+    }
+
     private boolean isDecoderOrSurfaceFailure(PlaybackException error) {
         if (error == null) return false;
         int code = error.errorCode;
@@ -270,6 +319,7 @@ final class MobilePlayerController {
         currentUrl = url == null ? "" : url;
         if (!isReconnect && (stage == 0 || !currentUrl.equals(lastLiveReconnectUrl))) {
             liveAutoReconnectAttempts = 0;
+            safeAudioModeForUrl = false;
         }
         lastLiveReconnectUrl = currentUrl;
         recoveryStage = stage;
@@ -293,10 +343,32 @@ final class MobilePlayerController {
         requestAudioFocus();
         SharedPreferences prefs = MobileCatalogEngine.prefs(activity);
         boolean preferSoftware = stage >= 2;
-        DefaultRenderersFactory renderersFactory = new DefaultRenderersFactory(activity)
+        final boolean useSafeAudio = safeAudioModeForUrl || preferSoftware;
+        DefaultRenderersFactory renderersFactory = new DefaultRenderersFactory(activity) {
+            @Override
+            protected androidx.media3.exoplayer.audio.AudioSink buildAudioSink(
+                    android.content.Context context,
+                    boolean enableFloatOutput,
+                    boolean enableAudioTrackPlaybackParams) {
+                androidx.media3.exoplayer.audio.DefaultAudioTrackBufferSizeProvider bufferProvider =
+                    new androidx.media3.exoplayer.audio.DefaultAudioTrackBufferSizeProvider.Builder()
+                        .setMinPcmBufferDurationUs(useSafeAudio ? 350_000 : 250_000)
+                        .setMaxPcmBufferDurationUs(1_000_000)
+                        .build();
+                DefaultAudioSink.Builder builder = new DefaultAudioSink.Builder(context)
+                    .setEnableFloatOutput(false)
+                    .setEnableAudioTrackPlaybackParams(!useSafeAudio && enableAudioTrackPlaybackParams)
+                    .setAudioProcessors(new AudioProcessor[]{ new Normalize48kAudioProcessor() })
+                    .setAudioTrackBufferSizeProvider(bufferProvider);
+                if (useSafeAudio) {
+                    builder.setAudioCapabilities(AudioCapabilities.DEFAULT_AUDIO_CAPABILITIES);
+                }
+                return builder.build();
+            }
+        }
             .setEnableDecoderFallback(true)
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON);
-        renderersFactory.setMediaCodecSelector(buildCodecSelector(preferSoftware));
+        renderersFactory.setMediaCodecSelector(buildCodecSelector(preferSoftware, useSafeAudio));
 
         DefaultHttpDataSource.Factory httpDataSourceFactory = new DefaultHttpDataSource.Factory()
             .setUserAgent("CanadianIPTV/0.6 AndroidMobile")
@@ -357,6 +429,12 @@ final class MobilePlayerController {
             .setMediaSourceFactory(mediaSourceFactory)
             .setLoadControl(loadControl)
             .build();
+        if (useSafeAudio) {
+            player.setTrackSelectionParameters(
+                player.getTrackSelectionParameters().buildUpon()
+                    .setMaxAudioChannelCount(2)
+                    .build());
+        }
         activePlayer = player;
         player.setPlayWhenReady(true);
 
@@ -581,6 +659,35 @@ final class MobilePlayerController {
                         player.play();
                         return;
                     }
+                }
+                boolean audioFailure = isAudioTrackFailure(error);
+                if (audioFailure && (!safeAudioModeForUrl || (!isVod && liveAutoReconnectAttempts < 4))) {
+                    boolean firstSafeAudioSwitch = !safeAudioModeForUrl;
+                    safeAudioModeForUrl = true;
+                    if (!isVod) {
+                        liveAutoReconnectAttempts++;
+                        int nextStage = firstSafeAudioSwitch ? stage : Math.min(2, stage + 1);
+                        long backoffMs = firstSafeAudioSwitch ? 1800L
+                            : Math.max(1800L, Math.min(3500L, 900L * liveAutoReconnectAttempts));
+                        scheduleLiveReconnect(currentTitle, currentUrl, nextStage,
+                            firstSafeAudioSwitch
+                                ? "Switching to compatible stereo audio…"
+                                : "Audio interrupted — reconnecting (" + liveAutoReconnectAttempts + "/4)…",
+                            backoffMs);
+                    } else {
+                        long errPos = Math.max(0L, player.getCurrentPosition());
+                        activePlayer = null;
+                        player.stop();
+                        player.release();
+                        final String recoveryUrl = currentUrl;
+                        android.widget.Toast.makeText(activity, "Switching to compatible stereo audio…", android.widget.Toast.LENGTH_SHORT).show();
+                        mainHandler.postDelayed(() -> {
+                            if (playerOpen && activePlayer == null && recoveryUrl.equals(currentUrl)) {
+                                startPlaybackAttempt(currentTitle, currentUrl, stage, compatMode, true, expectedDurMs, errPos, true);
+                            }
+                        }, 1800L);
+                    }
+                    return;
                 }
                 if (!isVod && liveAutoReconnectAttempts < 4) {
                     liveAutoReconnectAttempts++;
@@ -1043,10 +1150,16 @@ final class MobilePlayerController {
     }
 
     private static MediaCodecSelector buildCodecSelector(boolean preferSoftware) {
+        return buildCodecSelector(preferSoftware, false);
+    }
+
+    private static MediaCodecSelector buildCodecSelector(boolean preferSoftwareVideo, boolean preferSoftwareAudio) {
         return (mimeType, requiresSecureDecoder, requiresTunnelingDecoder) -> {
             List<MediaCodecInfo> list = MediaCodecSelector.DEFAULT.getDecoderInfos(
                 mimeType, requiresSecureDecoder, requiresTunnelingDecoder);
-            if (!preferSoftware || list.size() <= 1) return list;
+            boolean preferSw = (preferSoftwareVideo && androidx.media3.common.MimeTypes.isVideo(mimeType))
+                || (preferSoftwareAudio && androidx.media3.common.MimeTypes.isAudio(mimeType));
+            if (!preferSw || list.size() <= 1) return list;
             ArrayList<MediaCodecInfo> sw = new ArrayList<>();
             ArrayList<MediaCodecInfo> hw = new ArrayList<>();
             for (MediaCodecInfo info : list) {
