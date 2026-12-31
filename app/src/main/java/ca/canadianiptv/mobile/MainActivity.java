@@ -228,7 +228,7 @@ public class MainActivity extends Activity implements MobilePlayerController.Hos
     @Override
     protected void onDestroy() {
         super.onDestroy();
-        if (player != null) player.close();
+        if (player != null) player.destroy();
         if (engine != null) engine.shutdown();
     }
 
@@ -2728,6 +2728,26 @@ public class MainActivity extends Activity implements MobilePlayerController.Hos
                 showSettingsScreen();
             });
 
+        body.addView(ThemeDialogs.text(this, "SUBTITLES (OPENSUBTITLES V3)", 11, ThemeDialogs.MUTED, true), lp(-1, -2, 12, 6));
+        String subLangCode = p.getString(OpenSubtitlesV3Helper.PREF_SUB_LANG, "eng");
+        addSettingRow(body, "Preferred Subtitle Language",
+            "Filter OpenSubtitles v3 results & auto-select track",
+            OpenSubtitlesV3Helper.getLanguageLabel(subLangCode),
+            () -> showSubtitleLanguageDialog(this::showSettingsScreen));
+
+        int subSp = p.getInt(OpenSubtitlesV3Helper.PREF_SUB_TEXT_SP, 24);
+        addSettingRow(body, "Subtitle Text Size",
+            "Size used for captions during Movies, Shows & Live TV",
+            subSp + " sp",
+            () -> showSubtitleSizeDialog(this::showSettingsScreen));
+
+        int subStyleIdx = Math.max(0, Math.min(OpenSubtitlesV3Helper.STYLE_LABELS.length - 1,
+            p.getInt(OpenSubtitlesV3Helper.PREF_SUB_STYLE, 0)));
+        addSettingRow(body, "Subtitle Appearance Style",
+            "Outline, dark box, or yellow cinema caption styling",
+            OpenSubtitlesV3Helper.STYLE_LABELS[subStyleIdx],
+            () -> showSubtitleStyleDialog(this::showSettingsScreen));
+
         body.addView(ThemeDialogs.text(this, "CATALOGUE & CLEANUP", 11, ThemeDialogs.MUTED, true), lp(-1, -2, 12, 6));
         int refIdx = Math.max(0, Math.min(5, p.getInt("catalog_refresh_choice", 2)));
         addSettingRow(body, "Catalog Refresh Interval", "How often playlists refresh from provider",
@@ -2823,6 +2843,48 @@ public class MainActivity extends Activity implements MobilePlayerController.Hos
         }
 
         setContentChild(scroll);
+    }
+
+    private void showSubtitleLanguageDialog(Runnable onUpdated) {
+        SharedPreferences prefs = MobileCatalogEngine.prefs(this);
+        String cur = prefs.getString(OpenSubtitlesV3Helper.PREF_SUB_LANG, "eng");
+        int curIdx = 0;
+        for (int i = 0; i < OpenSubtitlesV3Helper.LANG_CODES.length; i++) {
+            if (OpenSubtitlesV3Helper.LANG_CODES[i].equalsIgnoreCase(cur)) { curIdx = i; break; }
+        }
+        ThemeDialogs.showMenu(this, "🌐", "Preferred Subtitle Language",
+            OpenSubtitlesV3Helper.LANG_LABELS, curIdx, idx -> {
+                prefs.edit().putString(OpenSubtitlesV3Helper.PREF_SUB_LANG, OpenSubtitlesV3Helper.LANG_CODES[idx]).apply();
+                if (player != null) player.clearOpenSubSearchCache();
+                if (onUpdated != null) onUpdated.run();
+            }, "CANCEL");
+    }
+
+    private void showSubtitleSizeDialog(Runnable onUpdated) {
+        SharedPreferences prefs = MobileCatalogEngine.prefs(this);
+        int curSp = prefs.getInt(OpenSubtitlesV3Helper.PREF_SUB_TEXT_SP, 24);
+        int curIdx = 1;
+        for (int i = 0; i < OpenSubtitlesV3Helper.TEXT_SP_VALUES.length; i++) {
+            if (OpenSubtitlesV3Helper.TEXT_SP_VALUES[i] == curSp) { curIdx = i; break; }
+        }
+        ThemeDialogs.showMenu(this, "Aa", "Subtitle Text Size",
+            OpenSubtitlesV3Helper.TEXT_SP_LABELS, curIdx, idx -> {
+                prefs.edit().putInt(OpenSubtitlesV3Helper.PREF_SUB_TEXT_SP, OpenSubtitlesV3Helper.TEXT_SP_VALUES[idx]).apply();
+                if (player != null) player.refreshSubtitleAppearance();
+                if (onUpdated != null) onUpdated.run();
+            }, "CANCEL");
+    }
+
+    private void showSubtitleStyleDialog(Runnable onUpdated) {
+        SharedPreferences prefs = MobileCatalogEngine.prefs(this);
+        int curStyle = Math.max(0, Math.min(OpenSubtitlesV3Helper.STYLE_LABELS.length - 1,
+            prefs.getInt(OpenSubtitlesV3Helper.PREF_SUB_STYLE, 0)));
+        ThemeDialogs.showMenu(this, "🎨", "Subtitle Appearance Style",
+            OpenSubtitlesV3Helper.STYLE_LABELS, curStyle, idx -> {
+                prefs.edit().putInt(OpenSubtitlesV3Helper.PREF_SUB_STYLE, idx).apply();
+                if (player != null) player.refreshSubtitleAppearance();
+                if (onUpdated != null) onUpdated.run();
+            }, "CANCEL");
     }
 
     private void addSettingRow(LinearLayout body, String title, String sub, String valBadge, Runnable onClick) {

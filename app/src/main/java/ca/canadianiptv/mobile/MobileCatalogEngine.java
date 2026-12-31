@@ -103,6 +103,9 @@ final class MobileCatalogEngine {
     final LruCache<String, String[]> epgCache = new LruCache<>(1500);
     final ConcurrentHashMap<String, Boolean> channelArchiveSupport = new ConcurrentHashMap<>();
     final ConcurrentHashMap<String, Boolean> freeHealthMap = new ConcurrentHashMap<>();
+    final ConcurrentHashMap<String, String> vodYearHintByUrl = new ConcurrentHashMap<>();
+    final ConcurrentHashMap<String, String> vodImdbHintByUrl = new ConcurrentHashMap<>();
+    final ConcurrentHashMap<String, Boolean> vodSeriesHintByUrl = new ConcurrentHashMap<>();
     final ArrayList<String[]> recentChannels = new ArrayList<>();
 
     volatile ProviderChannelData providerChannelCache;
@@ -275,6 +278,27 @@ final class MobileCatalogEngine {
         return null;
     }
 
+    String[] findXtreamForUrl(Context ctx, String streamUrl) {
+        if (streamUrl != null && !streamUrl.isEmpty()) {
+            SharedPreferences p = prefs(ctx);
+            for (PlaylistStore.PlaylistSource s : PlaylistStore.loadPlaylists(p, MobileCatalogEngine::decrypt)) {
+                if (s.enabled && s.isXtream() && !s.server.isEmpty() && !s.user.isEmpty()
+                        && streamUrl.startsWith(s.server)) {
+                    return new String[]{s.server, s.user, s.pass, s.name};
+                }
+            }
+        }
+        return getPrimaryXtream(ctx);
+    }
+
+    static String normalizeImdbId(String raw) {
+        if (raw == null) return "";
+        String t = raw.trim().toLowerCase(Locale.ROOT);
+        if (t.matches("^tt\\d{5,10}$")) return t;
+        if (t.matches("^\\d{5,10}$")) return "tt" + t;
+        return "";
+    }
+
     void invalidateAllProviderCaches(Context ctx) {
         providerChannelCache = null;
         moviesCatalogCache = null;
@@ -282,6 +306,9 @@ final class MobileCatalogEngine {
         moviesCachedAt = 0L;
         seriesCachedAt = 0L;
         epgCache.evictAll();
+        vodYearHintByUrl.clear();
+        vodImdbHintByUrl.clear();
+        vodSeriesHintByUrl.clear();
         try {
             File[] files = ctx.getCacheDir().listFiles();
             if (files != null) {
@@ -1457,6 +1484,9 @@ final class MobileCatalogEngine {
                             String url = src.server + "/movie/" + uPart + "/" + pPart + "/" + sid + "." + ext;
                             String poster = o.optString("stream_icon", "");
                             long durMs = parseDurationMs(o.optString("duration", ""));
+                            if (year > 0) vodYearHintByUrl.put(url, String.valueOf(year));
+                            String imdbId = normalizeImdbId(o.optString("imdb_id", o.optString("imdb", o.optString("tmdb", ""))));
+                            if (imdbId.startsWith("tt")) vodImdbHintByUrl.put(url, imdbId);
                             out.add(new VodItem(title, globalCid, url, poster, year, rNum, rLabel,
                                 added, order++, src.name, false, durMs, ext));
                         }
@@ -1496,8 +1526,12 @@ final class MobileCatalogEngine {
                             String rawGrp = row[1].isEmpty() ? "M3U Movies" : row[1];
                             String gCid = src.id + ":m3u:" + rawGrp;
                             catNames.put(gCid, rawGrp);
+                            int yr = extractVodYear(title, null);
+                            if (yr > 0 && row[2] != null && !row[2].isEmpty()) {
+                                vodYearHintByUrl.put(row[2], String.valueOf(yr));
+                            }
                             out.add(new VodItem(title, gCid, row[2], row.length > 3 ? row[3] : "",
-                                extractVodYear(title, null), 0.0, "", 0L, order++, src.name, false, 0L, "mp4"));
+                                yr, 0.0, "", 0L, order++, src.name, false, 0L, "mp4"));
                         }
                     }
                 } catch (Exception e) {
@@ -1541,8 +1575,13 @@ final class MobileCatalogEngine {
                 for (int i = 0; i < arr.length(); i++) {
                     JSONArray a = arr.optJSONArray(i);
                     if (a == null || a.length() < 12) continue;
-                    items.add(new VodItem(a.optString(0), a.optString(1), a.optString(2), a.optString(3),
-                        a.optInt(4), a.optDouble(5), a.optString(6), a.optLong(7), a.optInt(8),
+                    String uOrId = a.optString(2);
+                    int yr = a.optInt(4);
+                    if (!series && yr > 0 && uOrId != null && !uOrId.isEmpty()) {
+                        vodYearHintByUrl.put(uOrId, String.valueOf(yr));
+                    }
+                    items.add(new VodItem(a.optString(0), a.optString(1), uOrId, a.optString(3),
+                        yr, a.optDouble(5), a.optString(6), a.optLong(7), a.optInt(8),
                         a.optString(9), series, a.optLong(10), a.optString(11)));
                 }
             }
@@ -1623,6 +1662,11 @@ final class MobileCatalogEngine {
                             PlaylistStore.M3uEpisodeMatch ep = PlaylistStore.classifyM3uEpisode(row[0], row[1], row[2]);
                             if (ep == null || !targetShow.equalsIgnoreCase(ep.seriesName)) continue;
                             String sn = "Season " + ep.seasonNum;
+                            if (row[2] != null && !row[2].isEmpty()) {
+                                vodSeriesHintByUrl.put(row[2], Boolean.TRUE);
+                                int yr = extractVodYear(targetShow, null);
+                                if (yr > 0) vodYearHintByUrl.put(row[2], String.valueOf(yr));
+                            }
                             seasons.computeIfAbsent(sn, k -> new ArrayList<>())
                                 .add(new SeriesEpisode("E" + ep.episodeNum + "  " + ep.episodeTitle, row[2], sn, ep.episodeNum, 0L));
                         }
@@ -1663,6 +1707,9 @@ final class MobileCatalogEngine {
             String genre = info != null ? info.optString("genre", "") : "";
             String release = info != null ? info.optString("releaseDate", "") : "";
             String rating = info != null ? info.optString("rating", "") : "";
+            String imdbHint = info != null ? normalizeImdbId(info.optString("imdb_id", info.optString("imdb", ""))) : "";
+            int showYear = extractVodYear(showName + " " + release, info);
+            String yearHint = showYear > 0 ? String.valueOf(showYear) : "";
             StringBuilder meta = new StringBuilder();
             if (!release.isEmpty()) meta.append(release);
             if (!genre.isEmpty()) { if (meta.length() > 0) meta.append(" • "); meta.append(genre); }
@@ -1695,6 +1742,9 @@ final class MobileCatalogEngine {
                         long durMs = 0L;
                         JSONObject epInfo = ep.optJSONObject("info");
                         if (epInfo != null) durMs = parseDurationMs(epInfo.optString("duration", ""));
+                        vodSeriesHintByUrl.put(epUrl, Boolean.TRUE);
+                        if (!yearHint.isEmpty()) vodYearHintByUrl.put(epUrl, yearHint);
+                        if (imdbHint.startsWith("tt")) vodImdbHintByUrl.put(epUrl, imdbHint);
                         String label = "E" + epNum + "  " + title;
                         list.add(new SeriesEpisode(label, epUrl, sLabel, epNum, durMs));
                     }

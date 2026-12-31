@@ -6,7 +6,9 @@ import android.content.SharedPreferences;
 import android.content.pm.ActivityInfo;
 import android.content.res.Configuration;
 import android.graphics.Color;
+import android.graphics.PorterDuff;
 import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.media.AudioAttributes;
 import android.media.AudioFocusRequest;
@@ -16,15 +18,22 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.text.InputType;
 import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.LayoutInflater;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowManager;
+import android.widget.BaseAdapter;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
+import android.widget.ListView;
+import android.widget.ProgressBar;
+import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -46,6 +55,7 @@ import androidx.media3.common.Tracks;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.common.audio.AudioProcessor;
 import androidx.media3.common.audio.SonicAudioProcessor;
+import androidx.media3.datasource.DefaultDataSource;
 import androidx.media3.datasource.DefaultHttpDataSource;
 import androidx.media3.datasource.HttpDataSource;
 import androidx.media3.exoplayer.DefaultLoadControl;
@@ -70,12 +80,16 @@ import androidx.media3.extractor.DefaultExtractorsFactory;
 import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory;
 import androidx.media3.extractor.ts.TsExtractor;
 import androidx.media3.ui.PlayerView;
+import java.io.File;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BiConsumer;
 
 @UnstableApi
 final class MobilePlayerController {
@@ -135,6 +149,14 @@ final class MobilePlayerController {
     private final AtomicLong lastCallbackFrameAt = new AtomicLong(0L);
     private final AtomicInteger callbackFrameCount = new AtomicInteger(0);
     private Runnable overlayRebuilder;
+    private final ExecutorService subtitleExecutor = Executors.newSingleThreadExecutor();
+    private volatile OpenSubtitlesV3Helper.DownloadedSubtitle activeExternalSub;
+    private volatile String activeExternalSubUrl = "";
+    private volatile boolean pendingSelectExternalSub = false;
+    private OpenSubtitlesV3Helper.SearchBundle lastOpenSubBundle;
+    private String lastOpenSubBundleUrl = "";
+    private OpenSubtitlesV3Helper.VideoContext lastOpenSubQueryOverride;
+    private String lastOpenSubQueryOverrideUrl = "";
     private int cutoutLeft = 0;
     private int cutoutTop = 0;
     private int cutoutRight = 0;
@@ -152,6 +174,17 @@ final class MobilePlayerController {
     String getCurrentUrl() { return currentUrl; }
     String getCurrentTitle() { return currentTitle; }
 
+    void clearOpenSubSearchCache() {
+        lastOpenSubBundle = null;
+        lastOpenSubBundleUrl = "";
+    }
+
+    void refreshSubtitleAppearance() {
+        if (!playerOpen || activePlayerView == null) return;
+        SharedPreferences prefs = MobileCatalogEngine.prefs(activity);
+        OpenSubtitlesV3Helper.applySubtitleViewStyle(activePlayerView, prefs, 0, fullscreenMode ? 1.0f : 0.65f);
+    }
+
     void setFullscreen(boolean enable) {
         if (!playerOpen) return;
         fullscreenMode = enable;
@@ -160,6 +193,7 @@ final class MobilePlayerController {
             : ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
         applySystemUiAndWindowFlags();
         applyPlayerSafeInsets();
+        refreshSubtitleAppearance();
         host.onLayoutStateChanged(true, fullscreenMode);
         if (overlayRebuilder != null) overlayRebuilder.run();
     }
@@ -175,6 +209,7 @@ final class MobilePlayerController {
             fullscreenMode = landscape;
             applySystemUiAndWindowFlags();
             applyPlayerSafeInsets();
+            refreshSubtitleAppearance();
             host.onLayoutStateChanged(true, fullscreenMode);
             if (overlayRebuilder != null) overlayRebuilder.run();
         }
@@ -200,6 +235,11 @@ final class MobilePlayerController {
         activity.getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         applySystemUiAndWindowFlags();
         host.onLayoutStateChanged(false, false);
+    }
+
+    void destroy() {
+        close();
+        try { subtitleExecutor.shutdownNow(); } catch (Exception ignored) { }
     }
 
     private void cancelLiveReconnect() {
@@ -597,6 +637,11 @@ final class MobilePlayerController {
         releasePlayerInternal();
         currentTitle = title == null ? "Channel" : title;
         currentUrl = url == null ? "" : url;
+        if (!currentUrl.equals(activeExternalSubUrl)) {
+            activeExternalSub = null;
+            activeExternalSubUrl = "";
+            pendingSelectExternalSub = false;
+        }
         if (!isReconnect && (stage == 0 || !currentUrl.equals(lastLiveReconnectUrl))) {
             liveAutoReconnectAttempts = 0;
             safeAudioModeForUrl = false;
@@ -702,7 +747,8 @@ final class MobilePlayerController {
                 return super.getRetryDelayMsFor(loadErrorInfo);
             }
         };
-        DefaultMediaSourceFactory mediaSourceFactory = new DefaultMediaSourceFactory(httpDataSourceFactory, extractorsFactory)
+        DefaultDataSource.Factory mediaDataSourceFactory = new DefaultDataSource.Factory(activity, httpDataSourceFactory);
+        DefaultMediaSourceFactory mediaSourceFactory = new DefaultMediaSourceFactory(mediaDataSourceFactory, extractorsFactory)
             .setLoadErrorHandlingPolicy(liveAwareErrorPolicy);
 
         DefaultLoadControl loadControl = isVod
@@ -738,6 +784,7 @@ final class MobilePlayerController {
         playerView.setPlayer(player);
         playerView.setBackgroundColor(Color.BLACK);
         activePlayerView = playerView;
+        OpenSubtitlesV3Helper.applySubtitleViewStyle(playerView, prefs, 0, fullscreenMode ? 1.0f : 0.65f);
 
         FrameLayout frame = new FrameLayout(activity);
         frame.setBackgroundColor(Color.BLACK);
@@ -783,13 +830,20 @@ final class MobilePlayerController {
         host.onLayoutStateChanged(true, fullscreenMode);
 
         // Prepare media
+        OpenSubtitlesV3Helper.DownloadedSubtitle keepExternalSub =
+            (activeExternalSub != null && currentUrl.equals(activeExternalSubUrl)) ? activeExternalSub : null;
+        if (keepExternalSub != null) pendingSelectExternalSub = true;
+
         MediaItem.Builder mib = new MediaItem.Builder().setUri(Uri.parse(currentUrl));
         boolean useHls = isHlsStreamUrl(currentUrl);
         if (useHls) {
             mib.setMimeType(MimeTypes.APPLICATION_M3U8);
         }
+        if (keepExternalSub != null) {
+            mib.setSubtitleConfigurations(Collections.singletonList(keepExternalSub.toSubtitleConfiguration()));
+        }
         MediaItem mediaItem = mib.build();
-        if (!isVod && useHls && startPositionMs <= 0L) {
+        if (!isVod && useHls && startPositionMs <= 0L && keepExternalSub == null) {
             MediaSource hlsSource = new HlsMediaSource.Factory(httpDataSourceFactory)
                 .setExtractorFactory(new DefaultHlsExtractorFactory(tsFlags, true))
                 .setLoadErrorHandlingPolicy(liveAwareErrorPolicy)
@@ -928,6 +982,34 @@ final class MobilePlayerController {
             }
 
             @Override public void onIsPlayingChanged(boolean isPlaying) {
+                if (overlayRebuilder != null) overlayRebuilder.run();
+            }
+
+            @Override public void onTracksChanged(Tracks tracks) {
+                if (activePlayer != player || !playerOpen) return;
+                if (pendingSelectExternalSub && activeExternalSub != null
+                        && currentUrl.equals(activeExternalSubUrl)) {
+                    for (Tracks.Group grp : tracks.getGroups()) {
+                        if (grp.getType() != C.TRACK_TYPE_TEXT) continue;
+                        TrackGroup tg = grp.getMediaTrackGroup();
+                        for (int ti = 0; ti < grp.length; ti++) {
+                            if (!grp.isTrackSupported(ti)) continue;
+                            Format fmt = tg.getFormat(ti);
+                            String lbl = fmt.label == null ? "" : fmt.label;
+                            if (lbl.contains("[OSv3]")) {
+                                pendingSelectExternalSub = false;
+                                player.setTrackSelectionParameters(
+                                    player.getTrackSelectionParameters().buildUpon()
+                                        .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                                        .setOverrideForType(new TrackSelectionOverride(tg, Collections.singletonList(ti)))
+                                        .build()
+                                );
+                                if (overlayRebuilder != null) overlayRebuilder.run();
+                                return;
+                            }
+                        }
+                    }
+                }
                 if (overlayRebuilder != null) overlayRebuilder.run();
             }
 
@@ -1185,6 +1267,39 @@ final class MobilePlayerController {
             boolean sleepOn = sleepTimerEndAtMs > System.currentTimeMillis() && !sleepTimerLabel.isEmpty();
             sleepBtn.setText(sleepOn ? "⏰ " + sleepTimerLabel : "⏰ Sleep");
 
+            boolean hasActiveSub = false;
+            String activeSubLang = "";
+            if (!player.getTrackSelectionParameters().disabledTrackTypes.contains(C.TRACK_TYPE_TEXT)) {
+                for (Tracks.Group grp : player.getCurrentTracks().getGroups()) {
+                    if (grp.getType() != C.TRACK_TYPE_TEXT) continue;
+                    TrackGroup tg = grp.getMediaTrackGroup();
+                    for (int ti = 0; ti < grp.length; ti++) {
+                        if (grp.isTrackSelected(ti)) {
+                            hasActiveSub = true;
+                            Format fmt = tg.getFormat(ti);
+                            if (fmt.language != null && !fmt.language.isEmpty() && !"und".equalsIgnoreCase(fmt.language)) {
+                                activeSubLang = fmt.language.toUpperCase(Locale.ROOT);
+                            } else if (fmt.label != null && fmt.label.contains("[OSv3]")) {
+                                activeSubLang = "OSv3";
+                            }
+                            break;
+                        }
+                    }
+                    if (hasActiveSub) break;
+                }
+            }
+            if (hasActiveSub) {
+                subsBtn.setText(activeSubLang.isEmpty() ? "CC On" : ("CC [" + activeSubLang + "]"));
+                GradientDrawable sb = ThemeDialogs.round(activity, activeRest, 7);
+                sb.setStroke(dp(1), activeStroke);
+                subsBtn.setBackground(sb);
+            } else {
+                subsBtn.setText("CC Subs");
+                GradientDrawable sb = ThemeDialogs.round(activity, navRest, 7);
+                sb.setStroke(dp(1), navStroke);
+                subsBtn.setBackground(sb);
+            }
+
             // Recent row
             recRow.removeAllViews();
             if (!engine.recentChannels.isEmpty() && !isVod) {
@@ -1356,13 +1471,81 @@ final class MobilePlayerController {
                 overrides.add(new TrackSelectionOverride(tg, Collections.singletonList(i)));
             }
         }
+
+        if (trackType == C.TRACK_TYPE_TEXT) {
+            final String curUrl = currentUrl == null ? "" : currentUrl;
+            final String curTitle = currentTitle == null ? "" : currentTitle;
+            final boolean hasExternalActive = activeExternalSub != null && curUrl.equals(activeExternalSubUrl);
+            int embeddedCount = labels.size() - 1;
+
+            if (embeddedCount <= 0 && !hasExternalActive) {
+                if (currentIsVod) {
+                    openOpenSubtitlesDialog(player, curTitle, curUrl, onDone);
+                    return;
+                }
+                Dialog d = ThemeDialogs.showMessagePrimaryFocus(activity, "CC", "Subtitles",
+                    "This stream has no embedded subtitles.\n\nSearch OpenSubtitles v3 manually by movie or TV show title?",
+                    "🔍  OPENSUBTITLES V3",
+                    () -> openOpenSubtitlesDialog(player, curTitle, curUrl, onDone),
+                    "Aa  STYLE",
+                    () -> showSubtitleAppearanceMenu(onDone),
+                    "CANCEL", null);
+                d.setOnDismissListener(dlg -> scheduleOverlayHide());
+                return;
+            }
+
+            final int trackOptionCount = labels.size();
+            final int openSubSearchRow = labels.size();
+            labels.add("🌐  Search OpenSubtitles v3…");
+            final int syncRow = hasExternalActive ? labels.size() : -1;
+            if (hasExternalActive) {
+                String offTxt = activeExternalSub.offsetMs == 0
+                    ? "0.0s"
+                    : String.format(Locale.US, "%+.1fs", activeExternalSub.offsetMs / 1000.0);
+                labels.add("⏱  Subtitle Timing Sync (" + offTxt + ")…");
+            }
+            final int appearanceRow = labels.size();
+            labels.add("Aa  Subtitle Size, Style & Language…");
+
+            Dialog d = ThemeDialogs.showMenu(activity, "CC",
+                "Subtitles (" + Math.max(0, embeddedCount) + ")",
+                labels.toArray(new String[0]), checked, idx -> {
+                    if (idx == 0) {
+                        pendingSelectExternalSub = false;
+                        player.setTrackSelectionParameters(
+                            player.getTrackSelectionParameters().buildUpon()
+                                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                                .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                                .build()
+                        );
+                        if (onDone != null) onDone.run();
+                    } else if (idx > 0 && idx < trackOptionCount) {
+                        pendingSelectExternalSub = false;
+                        player.setTrackSelectionParameters(
+                            player.getTrackSelectionParameters().buildUpon()
+                                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                                .setOverrideForType(overrides.get(idx))
+                                .build()
+                        );
+                        if (onDone != null) onDone.run();
+                    } else if (idx == openSubSearchRow) {
+                        openOpenSubtitlesDialog(player, curTitle, curUrl, onDone);
+                    } else if (syncRow >= 0 && idx == syncRow) {
+                        showSubtitleSyncDialog(player, curUrl, onDone);
+                    } else if (idx == appearanceRow) {
+                        showSubtitleAppearanceMenu(onDone);
+                    }
+                }, "CANCEL");
+            d.setOnDismissListener(dlg -> scheduleOverlayHide());
+            return;
+        }
+
         if (labels.isEmpty()) {
-            Toast.makeText(activity, "No alternate tracks available", Toast.LENGTH_SHORT).show();
+            Toast.makeText(activity, "No alternate audio tracks available", Toast.LENGTH_SHORT).show();
             scheduleOverlayHide();
             return;
         }
-        Dialog d = ThemeDialogs.showMenu(activity, trackType == C.TRACK_TYPE_TEXT ? "CC" : "♫",
-            trackType == C.TRACK_TYPE_TEXT ? "Subtitles" : "Audio Track",
+        Dialog d = ThemeDialogs.showMenu(activity, "♫", "Audio Track",
             labels.toArray(new String[0]), checked, idx -> {
                 TrackSelectionOverride ov = overrides.get(idx);
                 androidx.media3.common.TrackSelectionParameters.Builder pb = player.getTrackSelectionParameters().buildUpon();
@@ -1376,6 +1559,622 @@ final class MobilePlayerController {
                 scheduleOverlayHide();
             }, "CANCEL");
         d.setOnDismissListener(dlg -> scheduleOverlayHide());
+    }
+
+    private void showSubtitleAppearanceMenu(Runnable onDone) {
+        stopOverlayHide();
+        SharedPreferences prefs = MobileCatalogEngine.prefs(activity);
+        String prefLang = OpenSubtitlesV3Helper.getLanguageLabel(
+            prefs.getString(OpenSubtitlesV3Helper.PREF_SUB_LANG, "eng"));
+        int textSp = prefs.getInt(OpenSubtitlesV3Helper.PREF_SUB_TEXT_SP, 24);
+        int styleIdx = Math.max(0, Math.min(OpenSubtitlesV3Helper.STYLE_LABELS.length - 1,
+            prefs.getInt(OpenSubtitlesV3Helper.PREF_SUB_STYLE, 0)));
+        String[] opts = {
+            "🌐  Preferred Language: " + prefLang,
+            "Aa  Text Size: " + textSp + " sp",
+            "🎨  Style: " + OpenSubtitlesV3Helper.STYLE_LABELS[styleIdx]
+        };
+        Dialog d = ThemeDialogs.showMenu(activity, "Aa", "Subtitle Settings", opts, -1, idx -> {
+            if (idx == 0) showSubtitleLanguagePicker(onDone);
+            else if (idx == 1) showSubtitleSizePicker(onDone);
+            else if (idx == 2) showSubtitleStylePicker(onDone);
+        }, "CLOSE");
+        d.setOnDismissListener(dlg -> scheduleOverlayHide());
+    }
+
+    private void showSubtitleLanguagePicker(Runnable onDone) {
+        SharedPreferences prefs = MobileCatalogEngine.prefs(activity);
+        String cur = prefs.getString(OpenSubtitlesV3Helper.PREF_SUB_LANG, "eng");
+        int curIdx = 0;
+        for (int i = 0; i < OpenSubtitlesV3Helper.LANG_CODES.length; i++) {
+            if (OpenSubtitlesV3Helper.LANG_CODES[i].equalsIgnoreCase(cur)) { curIdx = i; break; }
+        }
+        Dialog d = ThemeDialogs.showMenu(activity, "🌐", "Preferred Subtitle Language",
+            OpenSubtitlesV3Helper.LANG_LABELS, curIdx, idx -> {
+                prefs.edit().putString(OpenSubtitlesV3Helper.PREF_SUB_LANG, OpenSubtitlesV3Helper.LANG_CODES[idx]).apply();
+                clearOpenSubSearchCache();
+                if (onDone != null) onDone.run();
+            }, "CANCEL");
+        d.setOnDismissListener(dlg -> scheduleOverlayHide());
+    }
+
+    private void showSubtitleSizePicker(Runnable onDone) {
+        SharedPreferences prefs = MobileCatalogEngine.prefs(activity);
+        int curSp = prefs.getInt(OpenSubtitlesV3Helper.PREF_SUB_TEXT_SP, 24);
+        int curIdx = 1;
+        for (int i = 0; i < OpenSubtitlesV3Helper.TEXT_SP_VALUES.length; i++) {
+            if (OpenSubtitlesV3Helper.TEXT_SP_VALUES[i] == curSp) { curIdx = i; break; }
+        }
+        Dialog d = ThemeDialogs.showMenu(activity, "Aa", "Subtitle Text Size",
+            OpenSubtitlesV3Helper.TEXT_SP_LABELS, curIdx, idx -> {
+                prefs.edit().putInt(OpenSubtitlesV3Helper.PREF_SUB_TEXT_SP, OpenSubtitlesV3Helper.TEXT_SP_VALUES[idx]).apply();
+                refreshSubtitleAppearance();
+                if (onDone != null) onDone.run();
+            }, "CANCEL");
+        d.setOnDismissListener(dlg -> scheduleOverlayHide());
+    }
+
+    private void showSubtitleStylePicker(Runnable onDone) {
+        SharedPreferences prefs = MobileCatalogEngine.prefs(activity);
+        int curStyle = Math.max(0, Math.min(OpenSubtitlesV3Helper.STYLE_LABELS.length - 1,
+            prefs.getInt(OpenSubtitlesV3Helper.PREF_SUB_STYLE, 0)));
+        Dialog d = ThemeDialogs.showMenu(activity, "🎨", "Subtitle Appearance Style",
+            OpenSubtitlesV3Helper.STYLE_LABELS, curStyle, idx -> {
+                prefs.edit().putInt(OpenSubtitlesV3Helper.PREF_SUB_STYLE, idx).apply();
+                refreshSubtitleAppearance();
+                if (onDone != null) onDone.run();
+            }, "CANCEL");
+        d.setOnDismissListener(dlg -> scheduleOverlayHide());
+    }
+
+    private void showSubtitleSyncDialog(ExoPlayer player, String url, Runnable onDone) {
+        if (activePlayer != player || !playerOpen || activeExternalSub == null || !url.equals(activeExternalSubUrl)) {
+            return;
+        }
+        stopOverlayHide();
+        final OpenSubtitlesV3Helper.DownloadedSubtitle curSub = activeExternalSub;
+        String offStr = curSub.offsetMs == 0
+            ? "0.0s (Default)"
+            : String.format(Locale.US, "%+.1fs", curSub.offsetMs / 1000.0);
+        String[] opts = {
+            "⏪  Earlier  -2.0s",
+            "⏪  Earlier  -0.5s",
+            "↺   Reset Sync  (0.0s)",
+            "⏩  Later    +0.5s",
+            "⏩  Later    +2.0s"
+        };
+        final int[] deltas = {-2000, -500, 0, 500, 2000};
+        final boolean[] reopenLoop = {false};
+        Dialog d = ThemeDialogs.showMenu(activity, "⏱", "Subtitle Sync  •  " + offStr, opts, 2, idx -> {
+            int nextOffset = idx == 2 ? 0 : (curSub.offsetMs + deltas[idx]);
+            reopenLoop[0] = true;
+            applyExternalSubtitleOffset(player, url, curSub, nextOffset, () -> {
+                if (onDone != null) onDone.run();
+                if (playerOpen && activePlayer == player) {
+                    showSubtitleSyncDialog(player, url, onDone);
+                }
+            });
+        }, "DONE");
+        d.setOnDismissListener(dlg -> {
+            if (!reopenLoop[0]) scheduleOverlayHide();
+        });
+    }
+
+    private void applyExternalSubtitleOffset(ExoPlayer player, String url,
+            OpenSubtitlesV3Helper.DownloadedSubtitle sourceSub, int newOffsetMs, Runnable onDone) {
+        subtitleExecutor.execute(() -> {
+            try {
+                File cacheDir = new File(activity.getCacheDir(), "subtitles_v3");
+                File shiftedFile = OpenSubtitlesV3Helper.writeShiftedSubtitleFile(
+                    cacheDir,
+                    sourceSub.entry.id + "_" + Math.abs(sourceSub.entry.url.hashCode()),
+                    sourceSub.rawContent,
+                    sourceSub.formatExt,
+                    newOffsetMs);
+                OpenSubtitlesV3Helper.DownloadedSubtitle shiftedSub =
+                    new OpenSubtitlesV3Helper.DownloadedSubtitle(
+                        sourceSub.entry, sourceSub.rawContent, sourceSub.formatExt,
+                        sourceSub.mimeType, shiftedFile, newOffsetMs);
+                activity.runOnUiThread(() -> {
+                    if (activity.isFinishing() || !playerOpen || activePlayer != player
+                            || !url.equals(currentUrl)) {
+                        return;
+                    }
+                    attachExternalSubtitleInPlace(player, url, shiftedSub);
+                    Toast.makeText(activity,
+                        "Subtitle sync: " + String.format(Locale.US, "%+.1fs", newOffsetMs / 1000.0),
+                        Toast.LENGTH_SHORT).show();
+                    if (onDone != null) onDone.run();
+                });
+            } catch (Exception e) {
+                activity.runOnUiThread(() -> {
+                    if (!activity.isFinishing()) {
+                        Toast.makeText(activity, "Sync update failed: " + MobileCatalogEngine.safeError(e), Toast.LENGTH_SHORT).show();
+                    }
+                });
+            }
+        });
+    }
+
+    private void attachExternalSubtitleInPlace(ExoPlayer player, String url,
+            OpenSubtitlesV3Helper.DownloadedSubtitle downloaded) {
+        if (player == null || !playerOpen || activePlayer != player) return;
+        boolean seekable = player.isCurrentMediaItemSeekable();
+        long curPos = seekable ? Math.max(0L, player.getCurrentPosition()) : 0L;
+        boolean wasPlaying = player.getPlayWhenReady();
+
+        activeExternalSub = downloaded;
+        activeExternalSubUrl = url;
+        pendingSelectExternalSub = downloaded != null;
+
+        MediaItem.Builder mib = new MediaItem.Builder().setUri(Uri.parse(url));
+        if (isHlsStreamUrl(url)) mib.setMimeType(MimeTypes.APPLICATION_M3U8);
+        if (downloaded != null) {
+            mib.setSubtitleConfigurations(Collections.singletonList(downloaded.toSubtitleConfiguration()));
+        }
+        MediaItem updated = mib.build();
+
+        player.setTrackSelectionParameters(
+            player.getTrackSelectionParameters().buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, downloaded == null)
+                .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                .build()
+        );
+        if (seekable && curPos > 0L) {
+            player.setMediaItem(updated, curPos);
+        } else {
+            player.setMediaItem(updated);
+        }
+        player.prepare();
+        player.setPlayWhenReady(wasPlaying);
+        refreshSubtitleAppearance();
+    }
+
+    private void openOpenSubtitlesDialog(ExoPlayer player, String streamTitle, String url, Runnable onDone) {
+        stopOverlayHide();
+        SharedPreferences prefs = MobileCatalogEngine.prefs(activity);
+        final String prefLang = prefs.getString(OpenSubtitlesV3Helper.PREF_SUB_LANG, "eng");
+
+        OpenSubtitlesV3Helper.VideoContext initialCtx;
+        if (lastOpenSubQueryOverride != null && url.equals(lastOpenSubQueryOverrideUrl)) {
+            initialCtx = lastOpenSubQueryOverride;
+        } else {
+            String yearHint = engine.vodYearHintByUrl.get(url);
+            String imdbHint = engine.vodImdbHintByUrl.get(url);
+            boolean seriesHint = Boolean.TRUE.equals(engine.vodSeriesHintByUrl.get(url));
+            initialCtx = OpenSubtitlesV3Helper.parseContext(streamTitle, url, yearHint, imdbHint, seriesHint);
+        }
+
+        String[] xt = engine.findXtreamForUrl(activity, url);
+        final String xtSrv = xt != null ? xt[0] : "";
+        final String xtUsr = xt != null ? xt[1] : "";
+        final String xtPwd = xt != null ? xt[2] : "";
+
+        LinearLayout content = new LinearLayout(activity);
+        content.setOrientation(LinearLayout.VERTICAL);
+
+        TextView matchSummary = ThemeDialogs.text(activity, "Searching for " + initialCtx.displaySummary() + "…",
+            12, ThemeDialogs.MUTED, false);
+        matchSummary.setSingleLine(true);
+        matchSummary.setEllipsize(TextUtils.TruncateAt.END);
+        content.addView(matchSummary, new LinearLayout.LayoutParams(-1, -2));
+
+        HorizontalScrollView actionScroll = new HorizontalScrollView(activity);
+        actionScroll.setHorizontalScrollBarEnabled(false);
+        actionScroll.setFocusable(false);
+        LinearLayout.LayoutParams arp = new LinearLayout.LayoutParams(-1, -2);
+        arp.topMargin = dp(10);
+        content.addView(actionScroll, arp);
+
+        LinearLayout actionRow = new LinearLayout(activity);
+        actionRow.setOrientation(LinearLayout.HORIZONTAL);
+        actionRow.setGravity(Gravity.CENTER_VERTICAL);
+        actionScroll.addView(actionRow, new LinearLayout.LayoutParams(-2, -2));
+
+        TextView editSearchBtn = ThemeDialogs.pill(activity, "🔍 Edit Search", ThemeDialogs.PANEL_LIGHT, ThemeDialogs.DIVIDER);
+        editSearchBtn.setPadding(dp(10), dp(7), dp(10), dp(7));
+        editSearchBtn.setTextSize(12);
+        LinearLayout.LayoutParams abp1 = new LinearLayout.LayoutParams(-2, -2);
+        abp1.rightMargin = dp(6);
+        actionRow.addView(editSearchBtn, abp1);
+
+        TextView switchTitleBtn = ThemeDialogs.pill(activity, "⇄ Switch Match", ThemeDialogs.PANEL_LIGHT, ThemeDialogs.DIVIDER);
+        switchTitleBtn.setPadding(dp(10), dp(7), dp(10), dp(7));
+        switchTitleBtn.setTextSize(12);
+        switchTitleBtn.setVisibility(View.GONE);
+        LinearLayout.LayoutParams abp2 = new LinearLayout.LayoutParams(-2, -2);
+        abp2.rightMargin = dp(6);
+        actionRow.addView(switchTitleBtn, abp2);
+
+        TextView filterBtn = ThemeDialogs.pill(activity,
+            "all".equals(prefLang) ? "🌐 All Langs" : "🌐 " + OpenSubtitlesV3Helper.getLanguageLabel(prefLang),
+            ThemeDialogs.PANEL_LIGHT, ThemeDialogs.DIVIDER);
+        filterBtn.setPadding(dp(10), dp(7), dp(10), dp(7));
+        filterBtn.setTextSize(12);
+        filterBtn.setVisibility(View.GONE);
+        LinearLayout.LayoutParams abp3 = new LinearLayout.LayoutParams(-2, -2);
+        abp3.rightMargin = dp(6);
+        actionRow.addView(filterBtn, abp3);
+
+        TextView styleBtn = ThemeDialogs.pill(activity, "Aa Style", ThemeDialogs.PANEL_LIGHT, ThemeDialogs.DIVIDER);
+        styleBtn.setPadding(dp(10), dp(7), dp(10), dp(7));
+        styleBtn.setTextSize(12);
+        actionRow.addView(styleBtn, new LinearLayout.LayoutParams(-2, -2));
+
+        LinearLayout statusBox = new LinearLayout(activity);
+        statusBox.setOrientation(LinearLayout.HORIZONTAL);
+        statusBox.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams sbp = new LinearLayout.LayoutParams(-1, -2);
+        sbp.topMargin = dp(14);
+        content.addView(statusBox, sbp);
+
+        ProgressBar spinner = new ProgressBar(activity);
+        spinner.setIndeterminate(true);
+        spinner.getIndeterminateDrawable().setColorFilter(ThemeDialogs.RED, PorterDuff.Mode.SRC_IN);
+        LinearLayout.LayoutParams spp = new LinearLayout.LayoutParams(dp(26), dp(26));
+        spp.rightMargin = dp(12);
+        statusBox.addView(spinner, spp);
+
+        TextView statusMsg = ThemeDialogs.text(activity, "Matching IMDb & querying OpenSubtitles v3…", 13, ThemeDialogs.WHITE, false);
+        statusBox.addView(statusMsg, new LinearLayout.LayoutParams(0, -2, 1f));
+
+        ListView resultList = new ListView(activity);
+        resultList.setDivider(new ColorDrawable(ThemeDialogs.DIVIDER));
+        resultList.setDividerHeight(1);
+        resultList.setSelector(new ColorDrawable(ThemeDialogs.RED_DARK));
+        resultList.setDrawSelectorOnTop(false);
+        resultList.setVisibility(View.GONE);
+        int maxListPx = Math.max(dp(150), Math.min(dp(260), (int) (activity.getResources().getDisplayMetrics().heightPixels * 0.36f)));
+        LinearLayout.LayoutParams lpList = new LinearLayout.LayoutParams(-1, maxListPx);
+        lpList.topMargin = dp(10);
+        content.addView(resultList, lpList);
+
+        final OpenSubtitlesV3Helper.SearchBundle[] bundleRef = {null};
+        final boolean[] prefOnlyFilter = {!"all".equals(prefLang)};
+        final boolean[] destroyed = {false};
+        final ArrayList<OpenSubtitlesV3Helper.SubtitleEntry> visibleSubs = new ArrayList<>();
+
+        final BaseAdapter subAdapter = new BaseAdapter() {
+            @Override public int getCount() { return visibleSubs.size(); }
+            @Override public Object getItem(int position) { return visibleSubs.get(position); }
+            @Override public long getItemId(int position) { return position; }
+            @Override public View getView(int position, View convertView, ViewGroup parent) {
+                TextView row;
+                if (convertView instanceof TextView) {
+                    row = (TextView) convertView;
+                } else {
+                    row = ThemeDialogs.text(activity, "", 13, ThemeDialogs.WHITE, false);
+                    row.setGravity(Gravity.CENTER_VERTICAL);
+                    row.setPadding(dp(12), dp(9), dp(12), dp(9));
+                    row.setSingleLine(true);
+                    row.setEllipsize(TextUtils.TruncateAt.END);
+                    row.setLayoutParams(new android.widget.AbsListView.LayoutParams(-1, dp(44)));
+                }
+                OpenSubtitlesV3Helper.SubtitleEntry sub = visibleSubs.get(position);
+                boolean isCur = activeExternalSub != null && url.equals(activeExternalSubUrl)
+                    && sub.url.equals(activeExternalSub.entry.url);
+                String line = (isCur ? "✓  " : "")
+                    + sub.langName
+                    + (sub.detailLabel != null && !sub.detailLabel.isEmpty()
+                        ? "  •  " + sub.detailLabel
+                        : "  •  Track #" + (position + 1));
+                row.setText(line);
+                row.setTextColor(ThemeDialogs.WHITE);
+                row.setTypeface(Typeface.DEFAULT, isCur ? Typeface.BOLD : Typeface.NORMAL);
+                row.setBackgroundColor(isCur ? ThemeDialogs.RED_DARK : Color.TRANSPARENT);
+                return row;
+            }
+        };
+        resultList.setAdapter(subAdapter);
+
+        final Runnable applyFilterAndRender = () -> {
+            OpenSubtitlesV3Helper.SearchBundle b = bundleRef[0];
+            if (b == null || destroyed[0]) return;
+            spinner.setVisibility(View.GONE);
+
+            if (b.activeMatch != null) {
+                String srcNote = b.sourceUsed.isEmpty() ? "" : "  •  " + b.sourceUsed;
+                String epNote = (b.queryContext != null && b.queryContext.isSeries && b.queryContext.episode > 0)
+                    ? String.format(Locale.US, "  •  S%02dE%02d", b.queryContext.season, b.queryContext.episode) : "";
+                matchSummary.setText("Match: " + b.activeMatch.label() + epNote + srcNote);
+                matchSummary.setTextColor(ThemeDialogs.GREEN);
+            } else {
+                matchSummary.setText("Title: " + (b.queryContext != null ? b.queryContext.displaySummary() : streamTitle));
+                matchSummary.setTextColor(ThemeDialogs.MUTED);
+            }
+
+            if (b.titleMatches.size() > 1) {
+                switchTitleBtn.setVisibility(View.VISIBLE);
+                switchTitleBtn.setText("⇄ Match (" + b.titleMatches.size() + ")");
+            } else {
+                switchTitleBtn.setVisibility(View.GONE);
+            }
+
+            String curPrefLang = prefs.getString(OpenSubtitlesV3Helper.PREF_SUB_LANG, "eng");
+            ArrayList<OpenSubtitlesV3Helper.SubtitleEntry> prefMatched = new ArrayList<>();
+            ArrayList<OpenSubtitlesV3Helper.SubtitleEntry> otherLangs = new ArrayList<>();
+            for (OpenSubtitlesV3Helper.SubtitleEntry s : b.subtitles) {
+                if (!"all".equals(curPrefLang) && OpenSubtitlesV3Helper.matchesPreferredLanguage(s.langCode, curPrefLang)) {
+                    prefMatched.add(s);
+                } else {
+                    otherLangs.add(s);
+                }
+            }
+            if (prefOnlyFilter[0] && prefMatched.isEmpty() && !b.subtitles.isEmpty()) {
+                prefOnlyFilter[0] = false;
+            }
+            visibleSubs.clear();
+            if ("all".equals(curPrefLang)) {
+                visibleSubs.addAll(b.subtitles);
+            } else if (prefOnlyFilter[0]) {
+                visibleSubs.addAll(prefMatched);
+            } else {
+                visibleSubs.addAll(prefMatched);
+                visibleSubs.addAll(otherLangs);
+            }
+            subAdapter.notifyDataSetChanged();
+
+            if (!"all".equals(curPrefLang) && !b.subtitles.isEmpty()) {
+                filterBtn.setVisibility(View.VISIBLE);
+                filterBtn.setText(prefOnlyFilter[0]
+                    ? "🌐 " + OpenSubtitlesV3Helper.getLanguageLabel(curPrefLang) + " (" + prefMatched.size() + ")"
+                    : "🌐 All (" + b.subtitles.size() + ")");
+            } else {
+                filterBtn.setVisibility(View.GONE);
+            }
+
+            if (visibleSubs.isEmpty()) {
+                resultList.setVisibility(View.GONE);
+                statusBox.setVisibility(View.VISIBLE);
+                statusMsg.setText(b.errorMessage != null && !b.errorMessage.isEmpty()
+                    ? b.errorMessage
+                    : "No OpenSubtitles v3 entries found for this title.");
+                editSearchBtn.requestFocus();
+            } else {
+                statusBox.setVisibility(View.GONE);
+                resultList.setVisibility(View.VISIBLE);
+                resultList.requestFocus();
+            }
+        };
+
+        final Dialog dialog = ThemeDialogs.showCustom(activity, "🌐", "OpenSubtitles v3",
+            "ZERO-LOGIN", content, "CLOSE", dlg -> {
+                destroyed[0] = true;
+                scheduleOverlayHide();
+            }, editSearchBtn);
+
+        final BiConsumer<OpenSubtitlesV3Helper.VideoContext, String> runSearch = (queryCtx, explicitImdb) -> {
+            spinner.setVisibility(View.VISIBLE);
+            statusBox.setVisibility(View.VISIBLE);
+            resultList.setVisibility(View.GONE);
+            matchSummary.setText("Searching OpenSubtitles v3 for " + queryCtx.displaySummary() + "…");
+            matchSummary.setTextColor(ThemeDialogs.MUTED);
+            statusMsg.setText("Matching IMDb & fetching available tracks…");
+            final String searchPrefLang = prefs.getString(OpenSubtitlesV3Helper.PREF_SUB_LANG, "eng");
+
+            subtitleExecutor.execute(() -> {
+                OpenSubtitlesV3Helper.SearchBundle bundle = OpenSubtitlesV3Helper.searchOpenSubtitles(
+                    queryCtx, searchPrefLang, xtSrv, xtUsr, xtPwd, explicitImdb);
+                activity.runOnUiThread(() -> {
+                    if (destroyed[0] || activity.isFinishing() || !playerOpen || activePlayer != player
+                            || !url.equals(currentUrl)) {
+                        return;
+                    }
+                    bundleRef[0] = bundle;
+                    if (bundle.errorMessage == null && !bundle.subtitles.isEmpty()) {
+                        lastOpenSubBundle = bundle;
+                        lastOpenSubBundleUrl = url;
+                    }
+                    applyFilterAndRender.run();
+                });
+            });
+        };
+
+        filterBtn.setOnClickListener(v -> {
+            if (bundleRef[0] == null || bundleRef[0].subtitles.isEmpty()) return;
+            prefOnlyFilter[0] = !prefOnlyFilter[0];
+            applyFilterAndRender.run();
+        });
+
+        styleBtn.setOnClickListener(v -> showSubtitleAppearanceMenu(() -> {
+            if (!destroyed[0]) {
+                prefOnlyFilter[0] = !"all".equals(prefs.getString(OpenSubtitlesV3Helper.PREF_SUB_LANG, "eng"));
+                applyFilterAndRender.run();
+            }
+            if (onDone != null) onDone.run();
+        }));
+
+        editSearchBtn.setOnClickListener(v -> {
+            OpenSubtitlesV3Helper.VideoContext baseCtx =
+                bundleRef[0] != null && bundleRef[0].queryContext != null ? bundleRef[0].queryContext : initialCtx;
+            dialog.dismiss();
+            openOpenSubtitlesEditSearchDialog(player, streamTitle, url, baseCtx, onDone);
+        });
+
+        switchTitleBtn.setOnClickListener(v -> {
+            OpenSubtitlesV3Helper.SearchBundle curB = bundleRef[0];
+            if (curB == null || curB.titleMatches.size() < 2) return;
+            String[] mLabels = new String[curB.titleMatches.size()];
+            int curMIdx = 0;
+            for (int i = 0; i < curB.titleMatches.size(); i++) {
+                OpenSubtitlesV3Helper.TitleMatch tm = curB.titleMatches.get(i);
+                mLabels[i] = tm.label();
+                if (curB.activeMatch != null && tm.imdbId.equalsIgnoreCase(curB.activeMatch.imdbId)) {
+                    curMIdx = i;
+                }
+            }
+            ThemeDialogs.showMenu(activity, "🎞", "Select Matching Title", mLabels, curMIdx, mIdx -> {
+                OpenSubtitlesV3Helper.TitleMatch picked = curB.titleMatches.get(mIdx);
+                OpenSubtitlesV3Helper.VideoContext baseCtx =
+                    curB.queryContext != null ? curB.queryContext : initialCtx;
+                lastOpenSubQueryOverride = baseCtx.withQuery(picked.name, picked.year,
+                    "series".equalsIgnoreCase(picked.type), baseCtx.season, baseCtx.episode, picked.imdbId);
+                lastOpenSubQueryOverrideUrl = url;
+                lastOpenSubBundle = null;
+                lastOpenSubBundleUrl = "";
+                runSearch.accept(lastOpenSubQueryOverride, picked.imdbId);
+            }, "CANCEL");
+        });
+
+        resultList.setOnItemClickListener((parent, view, pos, id) -> {
+            if (pos < 0 || pos >= visibleSubs.size()) return;
+            OpenSubtitlesV3Helper.SubtitleEntry chosen = visibleSubs.get(pos);
+            resultList.setVisibility(View.GONE);
+            statusBox.setVisibility(View.VISIBLE);
+            spinner.setVisibility(View.VISIBLE);
+            statusMsg.setText("Downloading " + chosen.langName + " subtitle…");
+
+            subtitleExecutor.execute(() -> {
+                try {
+                    OpenSubtitlesV3Helper.DownloadedSubtitle downloaded =
+                        OpenSubtitlesV3Helper.downloadSubtitleToCache(activity, chosen, 0);
+                    activity.runOnUiThread(() -> {
+                        if (activity.isFinishing() || !playerOpen || activePlayer != player
+                                || !url.equals(currentUrl)) {
+                            return;
+                        }
+                        if (dialog.isShowing()) dialog.dismiss();
+                        attachExternalSubtitleInPlace(player, url, downloaded);
+                        Toast.makeText(activity,
+                            "Subtitle loaded: " + chosen.langName, Toast.LENGTH_SHORT).show();
+                        if (onDone != null) onDone.run();
+                    });
+                } catch (Exception e) {
+                    activity.runOnUiThread(() -> {
+                        if (destroyed[0] || activity.isFinishing()) return;
+                        spinner.setVisibility(View.GONE);
+                        resultList.setVisibility(View.VISIBLE);
+                        statusBox.setVisibility(View.GONE);
+                        Toast.makeText(activity,
+                            "Download failed: " + MobileCatalogEngine.safeError(e), Toast.LENGTH_LONG).show();
+                    });
+                }
+            });
+        });
+
+        if (lastOpenSubBundle != null && url.equals(lastOpenSubBundleUrl) && lastOpenSubBundle.errorMessage == null) {
+            bundleRef[0] = lastOpenSubBundle;
+            applyFilterAndRender.run();
+        } else {
+            runSearch.accept(initialCtx, initialCtx.imdbId);
+        }
+    }
+
+    private EditText subDialogInput(String hint) {
+        EditText et = new EditText(activity);
+        et.setHint(hint);
+        et.setHintTextColor(ThemeDialogs.MUTED);
+        et.setTextColor(ThemeDialogs.WHITE);
+        et.setTextSize(13);
+        et.setSingleLine(true);
+        et.setInputType(InputType.TYPE_CLASS_TEXT);
+        et.setPadding(dp(12), dp(8), dp(12), dp(8));
+        GradientDrawable bg = ThemeDialogs.round(activity, ThemeDialogs.PANEL, 8);
+        bg.setStroke(dp(1), ThemeDialogs.DIVIDER);
+        et.setBackground(bg);
+        return et;
+    }
+
+    private void openOpenSubtitlesEditSearchDialog(ExoPlayer player, String streamTitle, String url,
+            OpenSubtitlesV3Helper.VideoContext curCtx, Runnable onDone) {
+        LinearLayout form = new LinearLayout(activity);
+        form.setOrientation(LinearLayout.VERTICAL);
+
+        form.addView(ThemeDialogs.text(activity, "Movie or TV Show Title", 12, ThemeDialogs.MUTED, true),
+            new LinearLayout.LayoutParams(-1, -2));
+        EditText titleInput = subDialogInput("e.g. Inception");
+        titleInput.setText(curCtx.cleanTitle.isEmpty() ? streamTitle : curCtx.cleanTitle);
+        LinearLayout.LayoutParams tip = new LinearLayout.LayoutParams(-1, dp(44));
+        tip.topMargin = dp(4);
+        form.addView(titleInput, tip);
+
+        LinearLayout numRow = new LinearLayout(activity);
+        numRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams nrp = new LinearLayout.LayoutParams(-1, -2);
+        nrp.topMargin = dp(10);
+        form.addView(numRow, nrp);
+
+        LinearLayout yearCol = new LinearLayout(activity);
+        yearCol.setOrientation(LinearLayout.VERTICAL);
+        yearCol.addView(ThemeDialogs.text(activity, "Year (opt)", 11, ThemeDialogs.MUTED, true),
+            new LinearLayout.LayoutParams(-1, -2));
+        EditText yearInput = subDialogInput("2010");
+        yearInput.setInputType(InputType.TYPE_CLASS_NUMBER);
+        if (curCtx.year > 0) yearInput.setText(String.valueOf(curCtx.year));
+        LinearLayout.LayoutParams yip = new LinearLayout.LayoutParams(-1, dp(44));
+        yip.topMargin = dp(4);
+        yearCol.addView(yearInput, yip);
+        LinearLayout.LayoutParams c1p = new LinearLayout.LayoutParams(0, -2, 1f);
+        c1p.rightMargin = dp(8);
+        numRow.addView(yearCol, c1p);
+
+        LinearLayout seasonCol = new LinearLayout(activity);
+        seasonCol.setOrientation(LinearLayout.VERTICAL);
+        seasonCol.addView(ThemeDialogs.text(activity, "Season (TV)", 11, ThemeDialogs.MUTED, true),
+            new LinearLayout.LayoutParams(-1, -2));
+        EditText seasonInput = subDialogInput("1");
+        seasonInput.setInputType(InputType.TYPE_CLASS_NUMBER);
+        if (curCtx.isSeries) seasonInput.setText(String.valueOf(Math.max(1, curCtx.season)));
+        LinearLayout.LayoutParams sip = new LinearLayout.LayoutParams(-1, dp(44));
+        sip.topMargin = dp(4);
+        seasonCol.addView(seasonInput, sip);
+        LinearLayout.LayoutParams c2p = new LinearLayout.LayoutParams(0, -2, 1f);
+        c2p.rightMargin = dp(8);
+        numRow.addView(seasonCol, c2p);
+
+        LinearLayout epCol = new LinearLayout(activity);
+        epCol.setOrientation(LinearLayout.VERTICAL);
+        epCol.addView(ThemeDialogs.text(activity, "Episode (TV)", 11, ThemeDialogs.MUTED, true),
+            new LinearLayout.LayoutParams(-1, -2));
+        EditText epInput = subDialogInput("1");
+        epInput.setInputType(InputType.TYPE_CLASS_NUMBER);
+        if (curCtx.isSeries && curCtx.episode > 0) epInput.setText(String.valueOf(curCtx.episode));
+        LinearLayout.LayoutParams eip = new LinearLayout.LayoutParams(-1, dp(44));
+        eip.topMargin = dp(4);
+        epCol.addView(epInput, eip);
+        numRow.addView(epCol, new LinearLayout.LayoutParams(0, -2, 1f));
+
+        TextView searchBtn = ThemeDialogs.pill(activity, "🔍  SEARCH OPENSUBTITLES", ThemeDialogs.RED_DARK, ThemeDialogs.RED);
+        LinearLayout.LayoutParams sbp = new LinearLayout.LayoutParams(-1, dp(44));
+        sbp.topMargin = dp(14);
+        form.addView(searchBtn, sbp);
+
+        final boolean[] launchedSearch = {false};
+        Dialog editDlg = ThemeDialogs.showCustom(activity, "🔍", "Edit OpenSubtitles Search",
+            "MOVIE OR TV EPISODE", form, "CANCEL", dlg -> {
+                if (!launchedSearch[0]) scheduleOverlayHide();
+            }, titleInput);
+
+        searchBtn.setOnClickListener(v -> {
+            String newTitle = titleInput.getText() == null ? "" : titleInput.getText().toString().trim();
+            if (newTitle.isEmpty()) {
+                Toast.makeText(activity, "Enter a title to search", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            int newYear = 0;
+            try {
+                String ys = yearInput.getText() == null ? "" : yearInput.getText().toString().trim();
+                if (!ys.isEmpty()) newYear = Integer.parseInt(ys);
+            } catch (Exception ignored) { }
+            int newSeason = 0;
+            int newEp = 0;
+            try {
+                String ss = seasonInput.getText() == null ? "" : seasonInput.getText().toString().trim();
+                String es = epInput.getText() == null ? "" : epInput.getText().toString().trim();
+                if (!es.isEmpty()) {
+                    newEp = Math.max(1, Integer.parseInt(es));
+                    newSeason = ss.isEmpty() ? 1 : Math.max(0, Integer.parseInt(ss));
+                }
+            } catch (Exception ignored) { }
+            boolean isTv = newEp > 0;
+            launchedSearch[0] = true;
+            lastOpenSubQueryOverride = curCtx.withQuery(newTitle, newYear, isTv, newSeason, newEp, "");
+            lastOpenSubQueryOverrideUrl = url;
+            lastOpenSubBundle = null;
+            lastOpenSubBundleUrl = "";
+            editDlg.dismiss();
+            openOpenSubtitlesDialog(player, streamTitle, url, onDone);
+        });
     }
 
     private void showDecoderPicker(ExoPlayer player) {
