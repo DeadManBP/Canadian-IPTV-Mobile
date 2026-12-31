@@ -255,31 +255,29 @@ final class MobilePlayerController {
 
     private String buildPlaybackErrorDetail(PlaybackException error) {
         StringBuilder sb = new StringBuilder();
+        boolean hasDiag = isAudioTrackFailure(error) && lastAudioTrackDiag != null && !lastAudioTrackDiag.isEmpty();
+        if (hasDiag) {
+            sb.append("Diag: ").append(lastAudioTrackDiag);
+        }
         String msg = error == null ? null : error.getLocalizedMessage();
         if (msg != null && !msg.trim().isEmpty()) {
+            if (sb.length() > 0) sb.append("\n");
             sb.append(msg.trim());
-        } else {
+        } else if (sb.length() == 0) {
             sb.append("Could not play this stream.");
         }
         Throwable c = error == null ? null : error.getCause();
         int depth = 0;
-        while (c != null && depth < 4) {
+        while (c != null && depth < 3) {
             String cm = c.getMessage();
-            sb.append("\nCause: ").append(c.getClass().getSimpleName());
-            if (cm != null && !cm.trim().isEmpty()) {
-                sb.append(": ").append(cm.trim());
-            }
-            Throwable[] sup = c.getSuppressed();
-            if (sup != null && sup.length > 0 && sup[0] != null) {
-                sb.append(" [suppressed: ").append(sup[0].getClass().getSimpleName());
-                if (sup[0].getMessage() != null) sb.append(": ").append(sup[0].getMessage());
-                sb.append("]");
+            if (!(hasDiag && cm != null && cm.contains("AudioTrack init failed:"))) {
+                sb.append("\nCause: ").append(c.getClass().getSimpleName());
+                if (cm != null && !cm.trim().isEmpty()) {
+                    sb.append(": ").append(cm.trim());
+                }
             }
             c = c.getCause();
             depth++;
-        }
-        if (isAudioTrackFailure(error) && lastAudioTrackDiag != null && !lastAudioTrackDiag.isEmpty()) {
-            sb.append("\nAudioTrack diag: ").append(lastAudioTrackDiag);
         }
         return sb.toString();
     }
@@ -483,6 +481,7 @@ final class MobilePlayerController {
             }
 
             if (config.offload || !androidx.media3.common.util.Util.isEncodingLinearPcm(config.encoding)) {
+                diag.append("devs=").append(describeOutputDevices());
                 lastAudioTrackDiag = diag.toString();
                 if (primaryErr != null) throw primaryErr;
                 throw new UnsupportedOperationException("AudioTrack init failed: " + lastAudioTrackDiag);
@@ -519,8 +518,35 @@ final class MobilePlayerController {
                 return recovered;
             }
 
+            diag.append("devs=").append(describeOutputDevices());
             lastAudioTrackDiag = diag.toString();
             throw new UnsupportedOperationException("AudioTrack init failed: " + lastAudioTrackDiag);
+        }
+
+        private String describeOutputDevices() {
+            try {
+                AudioManager am = (AudioManager) activity.getSystemService(android.content.Context.AUDIO_SERVICE);
+                if (am == null) return "none";
+                android.media.AudioDeviceInfo[] infos = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS);
+                if (infos == null || infos.length == 0) return "empty";
+                StringBuilder out = new StringBuilder("[");
+                int added = 0;
+                for (android.media.AudioDeviceInfo d : infos) {
+                    if (d == null) continue;
+                    int tp = d.getType();
+                    if (tp == 18 || tp == 7) continue; // skip telephony earpiece/BT SCO
+                    if (added > 0) out.append(",");
+                    String name = tp == 9 ? "HDMI" : tp == 10 ? "ARC" : tp == 29 ? "eARC"
+                        : tp == 8 ? "BT" : tp == 2 ? "SPK" : tp == 11 ? "USB" : ("T" + tp);
+                    out.append(name).append("(r=").append(java.util.Arrays.toString(d.getSampleRates()))
+                        .append(",e=").append(java.util.Arrays.toString(d.getEncodings())).append(")");
+                    added++;
+                    if (added >= 3 || out.length() > 160) break;
+                }
+                return out.append("]").toString();
+            } catch (Throwable t) {
+                return "err:" + t.getClass().getSimpleName();
+            }
         }
     }
 
