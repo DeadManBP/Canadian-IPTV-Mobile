@@ -124,6 +124,8 @@ final class MobilePlayerController {
     private String lastLiveReconnectUrl = "";
     private long livePlaySessionId = 0L;
     private boolean safeAudioModeForUrl = false;
+    private int audioRecoveryAttemptsForUrl = 0;
+    private volatile String lastAudioTrackDiag = "";
     private Runnable liveReconnectRunnable;
     private long sleepTimerEndAtMs = 0L;
     private String sleepTimerLabel = "";
@@ -237,18 +239,100 @@ final class MobilePlayerController {
                 || code == PlaybackException.ERROR_CODE_AUDIO_TRACK_OFFLOAD_WRITE_FAILED) {
             return true;
         }
-        String msg = error.getMessage();
-        return msg != null && msg.contains("MediaCodecAudioRenderer");
+        Throwable t = error;
+        for (int i = 0; t != null && i < 6; i++) {
+            if (t instanceof AudioSink.InitializationException || t instanceof AudioSink.ConfigurationException) {
+                return true;
+            }
+            String m = t.getMessage();
+            if (m != null && (m.contains("MediaCodecAudioRenderer") || m.contains("AudioTrack init failed"))) {
+                return true;
+            }
+            t = t.getCause();
+        }
+        return false;
+    }
+
+    private String buildPlaybackErrorDetail(PlaybackException error) {
+        StringBuilder sb = new StringBuilder();
+        String msg = error == null ? null : error.getLocalizedMessage();
+        if (msg != null && !msg.trim().isEmpty()) {
+            sb.append(msg.trim());
+        } else {
+            sb.append("Could not play this stream.");
+        }
+        Throwable c = error == null ? null : error.getCause();
+        int depth = 0;
+        while (c != null && depth < 4) {
+            String cm = c.getMessage();
+            sb.append("\nCause: ").append(c.getClass().getSimpleName());
+            if (cm != null && !cm.trim().isEmpty()) {
+                sb.append(": ").append(cm.trim());
+            }
+            Throwable[] sup = c.getSuppressed();
+            if (sup != null && sup.length > 0 && sup[0] != null) {
+                sb.append(" [suppressed: ").append(sup[0].getClass().getSimpleName());
+                if (sup[0].getMessage() != null) sb.append(": ").append(sup[0].getMessage());
+                sb.append("]");
+            }
+            c = c.getCause();
+            depth++;
+        }
+        if (isAudioTrackFailure(error) && lastAudioTrackDiag != null && !lastAudioTrackDiag.isEmpty()) {
+            sb.append("\nAudioTrack diag: ").append(lastAudioTrackDiag);
+        }
+        return sb.toString();
+    }
+
+    private static int resolvePreferredOutputSampleRate() {
+        try {
+            int r = android.media.AudioTrack.getNativeOutputSampleRate(android.media.AudioManager.STREAM_MUSIC);
+            if (r == 48000 || r == 44100 || r == 96000) return r;
+        } catch (Throwable ignored) { }
+        return 48000;
+    }
+
+    private static final class StereoFoldAudioProcessor extends androidx.media3.common.audio.BaseAudioProcessor {
+        @Override protected AudioFormat onConfigure(AudioFormat inputAudioFormat) {
+            if (inputAudioFormat != null && inputAudioFormat.encoding == C.ENCODING_PCM_16BIT
+                    && inputAudioFormat.channelCount > 0 && inputAudioFormat.channelCount != 2) {
+                return new AudioFormat(inputAudioFormat.sampleRate, 2, C.ENCODING_PCM_16BIT);
+            }
+            return AudioFormat.NOT_SET;
+        }
+
+        @Override public void queueInput(java.nio.ByteBuffer inputBuffer) {
+            int ch = inputAudioFormat.channelCount;
+            int frameBytes = ch * 2;
+            int frames = frameBytes > 0 ? inputBuffer.remaining() / frameBytes : 0;
+            if (frames <= 0) return;
+            java.nio.ByteBuffer out = replaceOutputBuffer(frames * 4);
+            int pos = inputBuffer.position();
+            for (int i = 0; i < frames; i++) {
+                int base = pos + i * frameBytes;
+                short left = inputBuffer.getShort(base);
+                short right = ch >= 2 ? inputBuffer.getShort(base + 2) : left;
+                out.putShort(left);
+                out.putShort(right);
+            }
+            inputBuffer.position(pos + frames * frameBytes);
+            out.flip();
+        }
     }
 
     private static final class Normalize48kAudioProcessor implements AudioProcessor {
         private final SonicAudioProcessor sonic = new SonicAudioProcessor();
+        private final int targetSampleRateHz;
         private boolean active = false;
 
+        Normalize48kAudioProcessor(int targetSampleRateHz) {
+            this.targetSampleRateHz = targetSampleRateHz;
+        }
+
         @Override public AudioFormat configure(AudioFormat inputAudioFormat) throws UnhandledAudioFormatException {
-            if (inputAudioFormat != null && inputAudioFormat.encoding == C.ENCODING_PCM_16BIT
-                    && inputAudioFormat.sampleRate > 0 && inputAudioFormat.sampleRate != 48000) {
-                sonic.setOutputSampleRateHz(48000);
+            if (targetSampleRateHz > 0 && inputAudioFormat != null && inputAudioFormat.encoding == C.ENCODING_PCM_16BIT
+                    && inputAudioFormat.sampleRate > 0 && inputAudioFormat.sampleRate != targetSampleRateHz) {
+                sonic.setOutputSampleRateHz(targetSampleRateHz);
                 AudioFormat out = sonic.configure(inputAudioFormat);
                 active = sonic.isActive();
                 return out;
@@ -267,6 +351,176 @@ final class MobilePlayerController {
         @Override public void reset() { active = false; sonic.reset(); }
         @Override public long getDurationAfterProcessorApplied(long durationUs) {
             return active ? sonic.getDurationAfterProcessorApplied(durationUs) : durationUs;
+        }
+    }
+
+    private final class ShieldSafeAudioTrackProvider implements DefaultAudioSink.AudioTrackProvider {
+        private int alignFrameBytes(int bytes, int frameBytes) {
+            int f = Math.max(2, frameBytes);
+            int b = Math.max(f, bytes);
+            return ((b + f - 1) / f) * f;
+        }
+
+        private android.media.AudioTrack validateTrack(android.media.AudioTrack t, String tag, StringBuilder diag) {
+            if (t == null) {
+                diag.append(tag).append(":null; ");
+                return null;
+            }
+            int st;
+            try {
+                st = t.getState();
+            } catch (Throwable err) {
+                diag.append(tag).append(":stErr=").append(err.getClass().getSimpleName()).append("; ");
+                try { t.release(); } catch (Throwable ignored) { }
+                return null;
+            }
+            if (st == android.media.AudioTrack.STATE_INITIALIZED) {
+                return t;
+            }
+            diag.append(tag).append(":state=").append(st).append("; ");
+            try { t.release(); } catch (Throwable ignored) { }
+            return null;
+        }
+
+        private android.media.AudioTrack buildPcmBuilderTrack(
+                AudioSink.AudioTrackConfig config,
+                android.media.AudioAttributes attrs,
+                int bufSize,
+                String tag,
+                StringBuilder diag) {
+            try {
+                android.media.AudioFormat fmt = androidx.media3.common.util.Util.getAudioFormat(
+                    config.sampleRate, config.channelConfig, config.encoding);
+                android.media.AudioTrack.Builder b = new android.media.AudioTrack.Builder()
+                    .setAudioAttributes(attrs)
+                    .setAudioFormat(fmt)
+                    .setTransferMode(android.media.AudioTrack.MODE_STREAM)
+                    .setBufferSizeInBytes(bufSize);
+                if (android.os.Build.VERSION.SDK_INT >= 26) {
+                    b.setPerformanceMode(android.media.AudioTrack.PERFORMANCE_MODE_NONE);
+                }
+                return validateTrack(b.build(), tag, diag);
+            } catch (Throwable t) {
+                diag.append(tag).append(":").append(t.getClass().getSimpleName());
+                if (t.getMessage() != null) diag.append("(").append(t.getMessage()).append(")");
+                diag.append("; ");
+                return null;
+            }
+        }
+
+        @SuppressWarnings("deprecation")
+        private android.media.AudioTrack buildLegacyStreamMusicTrack(
+                AudioSink.AudioTrackConfig config,
+                int bufSize,
+                String tag,
+                StringBuilder diag) {
+            try {
+                android.media.AudioTrack t = new android.media.AudioTrack(
+                    android.media.AudioManager.STREAM_MUSIC,
+                    config.sampleRate,
+                    config.channelConfig,
+                    config.encoding,
+                    bufSize,
+                    android.media.AudioTrack.MODE_STREAM);
+                return validateTrack(t, tag, diag);
+            } catch (Throwable t) {
+                diag.append(tag).append(":").append(t.getClass().getSimpleName());
+                if (t.getMessage() != null) diag.append("(").append(t.getMessage()).append(")");
+                diag.append("; ");
+                return null;
+            }
+        }
+
+        private android.media.AudioTrack tryPcmFallbacks(
+                AudioSink.AudioTrackConfig config,
+                android.media.AudioAttributes safeAttrs,
+                int buf2x,
+                int buf1x,
+                String prefix,
+                StringBuilder diag) {
+            android.media.AudioTrack t = buildPcmBuilderTrack(config, safeAttrs, buf2x, prefix + "B2x", diag);
+            if (t != null) return t;
+            if (buf1x != buf2x) {
+                t = buildPcmBuilderTrack(config, safeAttrs, buf1x, prefix + "B1x", diag);
+                if (t != null) return t;
+            }
+            t = buildLegacyStreamMusicTrack(config, buf2x, prefix + "L2x", diag);
+            if (t != null) return t;
+            if (buf1x != buf2x) {
+                t = buildLegacyStreamMusicTrack(config, buf1x, prefix + "L1x", diag);
+                if (t != null) return t;
+            }
+            return null;
+        }
+
+        @Override public android.media.AudioTrack getAudioTrack(
+                AudioSink.AudioTrackConfig config,
+                androidx.media3.common.AudioAttributes audioAttributes,
+                int audioSessionId) {
+            StringBuilder diag = new StringBuilder();
+            diag.append("cfg(").append(config.sampleRate)
+                .append(",chCfg=").append(config.channelConfig)
+                .append(",enc=").append(config.encoding)
+                .append(",buf=").append(config.bufferSize)
+                .append(",off=").append(config.offload)
+                .append(",sid=").append(audioSessionId).append(") ");
+
+            android.media.AudioTrack primary = null;
+            RuntimeException primaryErr = null;
+            try {
+                primary = DefaultAudioSink.AudioTrackProvider.DEFAULT.getAudioTrack(
+                    config, audioAttributes, audioSessionId);
+                primary = validateTrack(primary, "T1", diag);
+            } catch (RuntimeException re) {
+                primaryErr = re;
+                diag.append("T1:").append(re.getClass().getSimpleName());
+                if (re.getMessage() != null) diag.append("(").append(re.getMessage()).append(")");
+                diag.append("; ");
+            }
+            if (primary != null) {
+                lastAudioTrackDiag = "";
+                return primary;
+            }
+
+            if (config.offload || !androidx.media3.common.util.Util.isEncodingLinearPcm(config.encoding)) {
+                lastAudioTrackDiag = diag.toString();
+                if (primaryErr != null) throw primaryErr;
+                throw new UnsupportedOperationException("AudioTrack init failed: " + lastAudioTrackDiag);
+            }
+
+            int minBuf = android.media.AudioTrack.getMinBufferSize(
+                config.sampleRate, config.channelConfig, config.encoding);
+            diag.append("minBuf=").append(minBuf).append(" ");
+            int chCount = Math.max(1, Integer.bitCount(config.channelConfig));
+            int frameBytes = Math.max(2, androidx.media3.common.util.Util.getPcmFrameSize(config.encoding, chCount));
+            int buf1x = minBuf > 0
+                ? alignFrameBytes(minBuf, frameBytes)
+                : alignFrameBytes(Math.max(16_384, Math.min(config.bufferSize > 0 ? config.bufferSize : 32_768, 65_536)), frameBytes);
+            int buf2x = minBuf > 0
+                ? Math.min(131_072, alignFrameBytes(minBuf * 2, frameBytes))
+                : alignFrameBytes(32_768, frameBytes);
+            if (buf2x < buf1x) buf2x = buf1x;
+
+            android.media.AudioAttributes safeAttrs = new android.media.AudioAttributes.Builder()
+                .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                .setContentType(android.media.AudioAttributes.CONTENT_TYPE_UNKNOWN)
+                .build();
+
+            android.media.AudioTrack recovered = tryPcmFallbacks(config, safeAttrs, buf2x, buf1x, "T2-", diag);
+            if (recovered != null) {
+                lastAudioTrackDiag = "";
+                return recovered;
+            }
+
+            try { Thread.sleep(90L); } catch (InterruptedException ignored) { }
+            recovered = tryPcmFallbacks(config, safeAttrs, buf2x, buf1x, "T5-", diag);
+            if (recovered != null) {
+                lastAudioTrackDiag = "";
+                return recovered;
+            }
+
+            lastAudioTrackDiag = diag.toString();
+            throw new UnsupportedOperationException("AudioTrack init failed: " + lastAudioTrackDiag);
         }
     }
 
@@ -320,6 +574,8 @@ final class MobilePlayerController {
         if (!isReconnect && (stage == 0 || !currentUrl.equals(lastLiveReconnectUrl))) {
             liveAutoReconnectAttempts = 0;
             safeAudioModeForUrl = false;
+            audioRecoveryAttemptsForUrl = 0;
+            lastAudioTrackDiag = "";
         }
         lastLiveReconnectUrl = currentUrl;
         recoveryStage = stage;
@@ -344,6 +600,10 @@ final class MobilePlayerController {
         SharedPreferences prefs = MobileCatalogEngine.prefs(activity);
         boolean preferSoftware = stage >= 2;
         final boolean useSafeAudio = safeAudioModeForUrl || preferSoftware;
+        final int primaryRateHz = resolvePreferredOutputSampleRate();
+        final int targetSampleRateHz = audioRecoveryAttemptsForUrl == 3
+            ? 0
+            : (audioRecoveryAttemptsForUrl == 2 ? (primaryRateHz == 48000 ? 44100 : 48000) : primaryRateHz);
         DefaultRenderersFactory renderersFactory = new DefaultRenderersFactory(activity) {
             @Override
             protected androidx.media3.exoplayer.audio.AudioSink buildAudioSink(
@@ -355,14 +615,17 @@ final class MobilePlayerController {
                         .setMinPcmBufferDurationUs(useSafeAudio ? 350_000 : 250_000)
                         .setMaxPcmBufferDurationUs(1_000_000)
                         .build();
-                DefaultAudioSink.Builder builder = new DefaultAudioSink.Builder(context)
+                AudioProcessor[] processors = useSafeAudio
+                    ? new AudioProcessor[]{ new StereoFoldAudioProcessor(), new Normalize48kAudioProcessor(targetSampleRateHz) }
+                    : new AudioProcessor[]{ new Normalize48kAudioProcessor(targetSampleRateHz) };
+                DefaultAudioSink.Builder builder = (useSafeAudio
+                    ? new DefaultAudioSink.Builder().setAudioCapabilities(AudioCapabilities.DEFAULT_AUDIO_CAPABILITIES)
+                    : new DefaultAudioSink.Builder(context))
                     .setEnableFloatOutput(false)
                     .setEnableAudioTrackPlaybackParams(!useSafeAudio && enableAudioTrackPlaybackParams)
-                    .setAudioProcessors(new AudioProcessor[]{ new Normalize48kAudioProcessor() })
-                    .setAudioTrackBufferSizeProvider(bufferProvider);
-                if (useSafeAudio) {
-                    builder.setAudioCapabilities(AudioCapabilities.DEFAULT_AUDIO_CAPABILITIES);
-                }
+                    .setAudioProcessors(processors)
+                    .setAudioTrackBufferSizeProvider(bufferProvider)
+                    .setAudioTrackProvider(new ShieldSafeAudioTrackProvider());
                 return builder.build();
             }
         }
@@ -661,18 +924,17 @@ final class MobilePlayerController {
                     }
                 }
                 boolean audioFailure = isAudioTrackFailure(error);
-                if (audioFailure && (!safeAudioModeForUrl || (!isVod && liveAutoReconnectAttempts < 4))) {
-                    boolean firstSafeAudioSwitch = !safeAudioModeForUrl;
+                if (audioFailure && audioRecoveryAttemptsForUrl < (isVod ? 3 : 4)) {
+                    audioRecoveryAttemptsForUrl++;
                     safeAudioModeForUrl = true;
+                    long backoffMs = audioRecoveryAttemptsForUrl == 1 ? 1800L : 2200L;
                     if (!isVod) {
                         liveAutoReconnectAttempts++;
-                        int nextStage = firstSafeAudioSwitch ? stage : Math.min(2, stage + 1);
-                        long backoffMs = firstSafeAudioSwitch ? 1800L
-                            : Math.max(1800L, Math.min(3500L, 900L * liveAutoReconnectAttempts));
+                        int nextStage = audioRecoveryAttemptsForUrl <= 2 ? stage : Math.min(2, stage + 1);
                         scheduleLiveReconnect(currentTitle, currentUrl, nextStage,
-                            firstSafeAudioSwitch
+                            audioRecoveryAttemptsForUrl == 1
                                 ? "Switching to compatible stereo audio…"
-                                : "Audio interrupted — reconnecting (" + liveAutoReconnectAttempts + "/4)…",
+                                : "Retrying safe audio mode (" + audioRecoveryAttemptsForUrl + "/4)…",
                             backoffMs);
                     } else {
                         long errPos = Math.max(0L, player.getCurrentPosition());
@@ -680,12 +942,16 @@ final class MobilePlayerController {
                         player.stop();
                         player.release();
                         final String recoveryUrl = currentUrl;
-                        android.widget.Toast.makeText(activity, "Switching to compatible stereo audio…", android.widget.Toast.LENGTH_SHORT).show();
+                        android.widget.Toast.makeText(activity,
+                            audioRecoveryAttemptsForUrl == 1
+                                ? "Switching to compatible stereo audio…"
+                                : "Retrying safe audio mode…",
+                            android.widget.Toast.LENGTH_SHORT).show();
                         mainHandler.postDelayed(() -> {
                             if (playerOpen && activePlayer == null && recoveryUrl.equals(currentUrl)) {
                                 startPlaybackAttempt(currentTitle, currentUrl, stage, compatMode, true, expectedDurMs, errPos, true);
                             }
-                        }, 1800L);
+                        }, backoffMs);
                     }
                     return;
                 }
@@ -702,7 +968,7 @@ final class MobilePlayerController {
                 } else if (stage == 1) {
                     startPlaybackAttempt(currentTitle, currentUrl, 2, true, isVod, expectedDurMs, player.getCurrentPosition(), true);
                 } else {
-                    String msg = error.getLocalizedMessage() == null ? "Could not play this stream." : error.getLocalizedMessage();
+                    String msg = buildPlaybackErrorDetail(error);
                     ThemeDialogs.showMessage(activity, "!", "Playback Error",
                         currentTitle + "\n\n" + msg,
                         "RETRY", () -> startPlaybackAttempt(currentTitle, currentUrl, 0, false, isVod, expectedDurMs, 0L, false),
