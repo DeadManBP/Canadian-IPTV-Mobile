@@ -657,6 +657,9 @@ final class PlaylistStore {
             settings.put("strip_group_prefixes", prefs.getBoolean("strip_group_prefixes", false));
             settings.put("show_player_clock_date", prefs.getBoolean("show_player_clock_date", true));
             settings.put("auto_check_updates", prefs.getBoolean(AppUpdater.PREF_AUTO_CHECK_UPDATES, true));
+            settings.put(OpenSubtitlesV3Helper.PREF_SUB_LANG, prefs.getString(OpenSubtitlesV3Helper.PREF_SUB_LANG, "eng"));
+            settings.put(OpenSubtitlesV3Helper.PREF_SUB_TEXT_SP, prefs.getInt(OpenSubtitlesV3Helper.PREF_SUB_TEXT_SP, 24));
+            settings.put(OpenSubtitlesV3Helper.PREF_SUB_STYLE, prefs.getInt(OpenSubtitlesV3Helper.PREF_SUB_STYLE, 0));
             settings.put("include_fast_free_sources", prefs.getBoolean("include_fast_free_sources", false));
             settings.put("free_streams_notice_accepted", prefs.getBoolean("free_streams_notice_accepted", false));
             settings.put("parental_enabled", prefs.getBoolean("parental_enabled", false));
@@ -745,6 +748,16 @@ final class PlaylistStore {
                 if (s.has("strip_group_prefixes")) ed.putBoolean("strip_group_prefixes", s.optBoolean("strip_group_prefixes", false));
                 if (s.has("show_player_clock_date")) ed.putBoolean("show_player_clock_date", s.optBoolean("show_player_clock_date", true));
                 if (s.has("auto_check_updates")) ed.putBoolean(AppUpdater.PREF_AUTO_CHECK_UPDATES, s.optBoolean("auto_check_updates", true));
+                if (s.has(OpenSubtitlesV3Helper.PREF_SUB_LANG)) {
+                    String l = s.optString(OpenSubtitlesV3Helper.PREF_SUB_LANG, "eng");
+                    if (!l.isEmpty()) ed.putString(OpenSubtitlesV3Helper.PREF_SUB_LANG, l);
+                }
+                if (s.has(OpenSubtitlesV3Helper.PREF_SUB_TEXT_SP)) {
+                    ed.putInt(OpenSubtitlesV3Helper.PREF_SUB_TEXT_SP, Math.max(14, Math.min(44, s.optInt(OpenSubtitlesV3Helper.PREF_SUB_TEXT_SP, 24))));
+                }
+                if (s.has(OpenSubtitlesV3Helper.PREF_SUB_STYLE)) {
+                    ed.putInt(OpenSubtitlesV3Helper.PREF_SUB_STYLE, Math.max(0, Math.min(2, s.optInt(OpenSubtitlesV3Helper.PREF_SUB_STYLE, 0))));
+                }
                 if (s.has("include_fast_free_sources")) ed.putBoolean("include_fast_free_sources", s.optBoolean("include_fast_free_sources", false));
                 if (s.has("free_streams_notice_accepted")) ed.putBoolean("free_streams_notice_accepted", s.optBoolean("free_streams_notice_accepted", false));
                 if (s.has("parental_enabled")) ed.putBoolean("parental_enabled", s.optBoolean("parental_enabled", false));
