@@ -969,7 +969,7 @@ final class MobileCatalogEngine {
         if (!forceRefresh && freeTvCatalogCache != null && !freeTvCatalogCache.channels.isEmpty()) {
             return freeTvCatalogCache;
         }
-        File cacheFile = new File(ctx.getCacheDir(), "free_tv_catalog_v2.json");
+        File cacheFile = new File(ctx.getCacheDir(), "free_tv_catalog_v3.json");
         if (!forceRefresh && cacheFile.exists() && cacheFile.length() > 100
                 && System.currentTimeMillis() - cacheFile.lastModified() < 6L * 60L * 60L * 1000L) {
             FreeTvCatalogData cached = readFreeTvCache(cacheFile);
@@ -1026,6 +1026,14 @@ final class MobileCatalogEngine {
         return result;
     }
 
+    private static boolean isWebPageStreamUrl(String name, String url) {
+        if (name != null && name.contains("Ⓨ")) return true;
+        if (url == null) return false;
+        String low = url.toLowerCase(Locale.ROOT);
+        return low.contains("youtube.com/") || low.contains("youtu.be/")
+            || low.contains("twitch.tv/") || low.contains("dailymotion.com/");
+    }
+
     private void parseFreeTvMarkdown(String md, String code, String countryLabel, String defaultLang,
             LinkedHashMap<String, FreeChannel> byUrl) {
         if (md == null || md.isEmpty()) return;
@@ -1034,7 +1042,7 @@ final class MobileCatalogEngine {
             String name = m.group(1) == null ? "" : m.group(1).replaceAll("<[^>]+>", "").trim();
             String url = m.group(2) == null ? "" : m.group(2).trim();
             String logo = m.group(3) == null ? "" : m.group(3).trim();
-            if (name.isEmpty() || url.isEmpty() || byUrl.containsKey(url)) continue;
+            if (name.isEmpty() || url.isEmpty() || byUrl.containsKey(url) || isWebPageStreamUrl(name, url)) continue;
             String lower = name.toLowerCase(Locale.ROOT);
             String lang = (lower.contains("tva") || lower.contains("ici") || lower.contains("radio-canada")
                 || lower.contains("tele-quebec") || lower.contains("lcn") || lower.contains("noovo")
@@ -1065,7 +1073,7 @@ final class MobileCatalogEngine {
                 String cc = m3uAttr(line, "tvg-country");
                 if (!cc.isEmpty()) curCountry = cc.toUpperCase(Locale.ROOT);
             } else if (!line.startsWith("#")) {
-                if (!curName.isEmpty() && line.startsWith("http")) {
+                if (!curName.isEmpty() && line.startsWith("http") && !isWebPageStreamUrl(curName, line)) {
                     String fast = classifyFastProvider(curName, curGroup, line);
                     String lang = normalizeFreeLanguage(curLang, curName, curCountry);
                     String cCode = curCountry.isEmpty() ? defaultCode : curCountry;
