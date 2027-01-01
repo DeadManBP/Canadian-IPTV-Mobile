@@ -68,6 +68,7 @@ import androidx.media3.exoplayer.audio.DefaultAudioSink;
 import androidx.media3.exoplayer.audio.DefaultAudioTrackBufferSizeProvider;
 import androidx.media3.exoplayer.hls.DefaultHlsExtractorFactory;
 import androidx.media3.exoplayer.hls.HlsMediaSource;
+import androidx.media3.exoplayer.hls.SampleQueueMappingException;
 import androidx.media3.exoplayer.mediacodec.MediaCodecInfo;
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector;
 import androidx.media3.exoplayer.mediacodec.MediaCodecUtil;
@@ -134,9 +135,13 @@ final class MobilePlayerController {
     private String currentUrl = "";
     private boolean currentIsVod = false;
     private long currentExpectedDurMs = 0L;
+    private static final int MAX_LIVE_RECONNECTS_PER_SESSION = 24;
     private int liveAutoReconnectAttempts = 0;
+    private int liveSessionReconnectTotal = 0;
     private String lastLiveReconnectUrl = "";
     private long livePlaySessionId = 0L;
+    private final java.util.Set<String> hlsDisableChunklessUrls =
+        java.util.Collections.synchronizedSet(new java.util.HashSet<>());
     private boolean safeAudioModeForUrl = false;
     private int audioRecoveryAttemptsForUrl = 0;
     private volatile String lastAudioTrackDiag = "";
@@ -268,6 +273,59 @@ final class MobilePlayerController {
             t = t.getCause();
         }
         return false;
+    }
+
+    private boolean isSampleQueueMappingError(Throwable throwable) {
+        Throwable t = throwable;
+        for (int depth = 0; t != null && depth < 10; depth++) {
+            if (t instanceof SampleQueueMappingException) return true;
+            String m = t.getMessage();
+            if (m != null && (m.contains("SampleQueueMappingException") || m.contains("Unable to bind a sample queue"))) {
+                return true;
+            }
+            t = t.getCause();
+        }
+        return false;
+    }
+
+    private String summarizePlaybackErrorReason(PlaybackException error) {
+        if (error == null) return "Playback error";
+        if (isSampleQueueMappingError(error)) return "HLS track map";
+        if (isBehindLiveWindowError(error)) return "Live edge";
+        Throwable t = error;
+        for (int depth = 0; t != null && depth < 6; depth++) {
+            if (t instanceof HttpDataSource.InvalidResponseCodeException) {
+                return "HTTP " + ((HttpDataSource.InvalidResponseCodeException) t).responseCode;
+            }
+            if (t instanceof java.net.UnknownHostException) return "DNS failed";
+            if (t instanceof java.net.SocketTimeoutException) return "Timeout";
+            if (t instanceof java.net.ConnectException) return "Connect failed";
+            if (t instanceof javax.net.ssl.SSLException) return "TLS error";
+            if (t instanceof java.io.EOFException || t instanceof java.net.SocketException) return "Connection reset";
+            t = t.getCause();
+        }
+        if (isDecoderOrSurfaceFailure(error)) return "Decoder";
+        if (isAudioTrackFailure(error)) return "Audio init";
+        int code = error.errorCode;
+        if (code == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT) return "Timeout";
+        if (code == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED) return "Network failed";
+        if (code == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS) return "HTTP error";
+        if (code == PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND) return "Not found";
+        if (code == PlaybackException.ERROR_CODE_IO_NO_PERMISSION) return "Denied";
+        if (code == PlaybackException.ERROR_CODE_IO_UNSPECIFIED) return "IO error";
+        if (code == PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED
+                || code == PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED) return "Stream parse";
+        return "Playback error";
+    }
+
+    private long computeLiveReconnectBackoffMs(boolean isHls, String reasonTag, int attempt) {
+        int n = Math.max(1, attempt);
+        boolean socketOrHttpLimit = !isHls
+            || (reasonTag != null && (reasonTag.startsWith("HTTP ") || "Connection reset".equals(reasonTag)));
+        if (socketOrHttpLimit) {
+            return Math.min(6000L, 1800L + 1200L * (n - 1));
+        }
+        return Math.min(4000L, 900L * n);
     }
 
     private boolean isAudioTrackFailure(PlaybackException error) {
@@ -644,6 +702,7 @@ final class MobilePlayerController {
         }
         if (!isReconnect && (stage == 0 || !currentUrl.equals(lastLiveReconnectUrl))) {
             liveAutoReconnectAttempts = 0;
+            liveSessionReconnectTotal = 0;
             safeAudioModeForUrl = false;
             audioRecoveryAttemptsForUrl = 0;
             lastAudioTrackDiag = "";
@@ -706,8 +765,8 @@ final class MobilePlayerController {
 
         DefaultHttpDataSource.Factory httpDataSourceFactory = new DefaultHttpDataSource.Factory()
             .setUserAgent("CanadianIPTV/0.6 AndroidMobile")
-            .setConnectTimeoutMs(20_000)
-            .setReadTimeoutMs(20_000)
+            .setConnectTimeoutMs(isVod ? 20_000 : 12_000)
+            .setReadTimeoutMs(isVod ? 20_000 : 12_000)
             .setAllowCrossProtocolRedirects(true)
             .setKeepPostFor302Redirects(true);
         final int tsFlags = DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES
@@ -836,20 +895,30 @@ final class MobilePlayerController {
 
         MediaItem.Builder mib = new MediaItem.Builder().setUri(Uri.parse(currentUrl));
         boolean useHls = isHlsStreamUrl(currentUrl);
-        if (useHls) {
+        boolean disableChunkless = hlsDisableChunklessUrls.contains(currentUrl);
+        if (useHls || disableChunkless) {
             mib.setMimeType(MimeTypes.APPLICATION_M3U8);
         }
         if (keepExternalSub != null) {
             mib.setSubtitleConfigurations(Collections.singletonList(keepExternalSub.toSubtitleConfiguration()));
         }
         MediaItem mediaItem = mib.build();
-        if (!isVod && useHls && startPositionMs <= 0L && keepExternalSub == null) {
-            MediaSource hlsSource = new HlsMediaSource.Factory(httpDataSourceFactory)
-                .setExtractorFactory(new DefaultHlsExtractorFactory(tsFlags, true))
+        if ((useHls || disableChunkless) && keepExternalSub == null) {
+            HlsMediaSource.Factory hlsFactory = new HlsMediaSource.Factory(httpDataSourceFactory)
                 .setLoadErrorHandlingPolicy(liveAwareErrorPolicy)
-                .setTimestampAdjusterInitializationTimeoutMs(15_000L)
-                .createMediaSource(mediaItem);
-            player.setMediaSource(hlsSource);
+                .setTimestampAdjusterInitializationTimeoutMs(15_000L);
+            if (disableChunkless) {
+                hlsFactory.setAllowChunklessPreparation(false)
+                    .setExtractorFactory(new DefaultHlsExtractorFactory());
+            } else {
+                hlsFactory.setExtractorFactory(new DefaultHlsExtractorFactory(tsFlags, true));
+            }
+            MediaSource hlsSource = hlsFactory.createMediaSource(mediaItem);
+            if (startPositionMs > 1500L) {
+                player.setMediaSource(hlsSource, startPositionMs);
+            } else {
+                player.setMediaSource(hlsSource);
+            }
         } else {
             player.setMediaItem(mediaItem);
             if (startPositionMs > 1500L) {
@@ -910,9 +979,15 @@ final class MobilePlayerController {
                     bufferingSince[0] = 0L;
                     if (readySince[0] == 0L) {
                         readySince[0] = now;
-                    } else if (!isVod && now - readySince[0] >= 45_000L && liveAutoReconnectAttempts > 0) {
-                        liveAutoReconnectAttempts = 0;
-                        backwardLoops[0] = 0;
+                    } else if (!isVod) {
+                        long healthyMs = now - readySince[0];
+                        if (healthyMs >= 45_000L && liveAutoReconnectAttempts > 0) {
+                            liveAutoReconnectAttempts = 0;
+                            backwardLoops[0] = 0;
+                        }
+                        if (healthyMs >= 300_000L && liveSessionReconnectTotal > 0) {
+                            liveSessionReconnectTotal = 0;
+                        }
                     }
                     if (!isVod && !player.isCurrentMediaItemSeekable() && pos >= 0L && pos < lastPos[0] - 1500L) {
                         if (firstLoopAt[0] == 0L || now - firstLoopAt[0] > 60_000L) {
@@ -922,8 +997,10 @@ final class MobilePlayerController {
                             backwardLoops[0]++;
                         }
                         lastPos[0] = pos;
-                        if (backwardLoops[0] >= 2 && liveAutoReconnectAttempts < 4) {
+                        if (backwardLoops[0] >= 2 && liveAutoReconnectAttempts < 4
+                                && liveSessionReconnectTotal < MAX_LIVE_RECONNECTS_PER_SESSION) {
                             liveAutoReconnectAttempts++;
+                            liveSessionReconnectTotal++;
                             scheduleLiveReconnect(currentTitle, currentUrl, recoveryStage,
                                 "Stream looping — reconnecting to live edge…", 500L);
                             return;
@@ -935,8 +1012,10 @@ final class MobilePlayerController {
                     readySince[0] = 0L;
                     if (st == Player.STATE_BUFFERING) {
                         if (bufferingSince[0] == 0L) bufferingSince[0] = now;
-                        if (!isVod && now - bufferingSince[0] >= 20_000L && liveAutoReconnectAttempts < 4) {
+                        if (!isVod && now - bufferingSince[0] >= 20_000L && liveAutoReconnectAttempts < 4
+                                && liveSessionReconnectTotal < MAX_LIVE_RECONNECTS_PER_SESSION) {
                             liveAutoReconnectAttempts++;
+                            liveSessionReconnectTotal++;
                             scheduleLiveReconnect(currentTitle, currentUrl, recoveryStage,
                                 "Stream stalled buffering — reconnecting (" + liveAutoReconnectAttempts + "/4)…", 700L);
                             return;
@@ -966,8 +1045,10 @@ final class MobilePlayerController {
             @Override public void onPlaybackStateChanged(int state) {
                 if (activePlayer != player || !playerOpen) return;
                 if (state == Player.STATE_ENDED) {
-                    if (!isVod && liveAutoReconnectAttempts < 6) {
+                    if (!isVod && liveAutoReconnectAttempts < 6
+                            && liveSessionReconnectTotal < MAX_LIVE_RECONNECTS_PER_SESSION) {
                         liveAutoReconnectAttempts++;
+                        liveSessionReconnectTotal++;
                         scheduleLiveReconnect(currentTitle, currentUrl, recoveryStage,
                             "Stream transition — reconnecting…", 650L);
                         return;
@@ -1031,6 +1112,26 @@ final class MobilePlayerController {
                         return;
                     }
                 }
+                if (isSampleQueueMappingError(error) && hlsDisableChunklessUrls.add(currentUrl)) {
+                    if (!isVod) {
+                        scheduleLiveReconnect(currentTitle, currentUrl, recoveryStage,
+                            "Switching HLS stream to safe track mode…", 350L);
+                    } else {
+                        long errPos = Math.max(0L, player.getCurrentPosition());
+                        activePlayer = null;
+                        player.stop();
+                        player.release();
+                        final String recoveryUrl = currentUrl;
+                        android.widget.Toast.makeText(activity,
+                            "Switching HLS stream to safe track mode…", android.widget.Toast.LENGTH_SHORT).show();
+                        mainHandler.postDelayed(() -> {
+                            if (playerOpen && activePlayer == null && recoveryUrl.equals(currentUrl)) {
+                                startPlaybackAttempt(currentTitle, currentUrl, stage, compatMode, true, expectedDurMs, errPos, true);
+                            }
+                        }, 350L);
+                    }
+                    return;
+                }
                 boolean audioFailure = isAudioTrackFailure(error);
                 if (audioFailure && audioRecoveryAttemptsForUrl < (isVod ? 3 : 4)) {
                     audioRecoveryAttemptsForUrl++;
@@ -1038,6 +1139,7 @@ final class MobilePlayerController {
                     long backoffMs = audioRecoveryAttemptsForUrl == 1 ? 1800L : 2200L;
                     if (!isVod) {
                         liveAutoReconnectAttempts++;
+                        liveSessionReconnectTotal++;
                         int nextStage = audioRecoveryAttemptsForUrl <= 2 ? stage : Math.min(2, stage + 1);
                         scheduleLiveReconnect(currentTitle, currentUrl, nextStage,
                             audioRecoveryAttemptsForUrl == 1
@@ -1063,12 +1165,17 @@ final class MobilePlayerController {
                     }
                     return;
                 }
-                if (!isVod && liveAutoReconnectAttempts < 4) {
+                String reasonTag = summarizePlaybackErrorReason(error);
+                if (!isVod && liveAutoReconnectAttempts < 4
+                        && liveSessionReconnectTotal < MAX_LIVE_RECONNECTS_PER_SESSION) {
                     liveAutoReconnectAttempts++;
+                    liveSessionReconnectTotal++;
                     int nextStage = isDecoderOrSurfaceFailure(error) ? Math.min(2, stage + 1) : stage;
+                    boolean currentlyHls = isHlsStreamUrl(currentUrl) || hlsDisableChunklessUrls.contains(currentUrl);
+                    long backoffMs = computeLiveReconnectBackoffMs(currentlyHls, reasonTag, liveAutoReconnectAttempts);
                     scheduleLiveReconnect(currentTitle, currentUrl, nextStage,
-                        "Stream interrupted — reconnecting (" + liveAutoReconnectAttempts + "/4)…",
-                        Math.min(3500L, 700L * liveAutoReconnectAttempts));
+                        "Stream interrupted (" + reasonTag + ") — reconnecting (" + liveAutoReconnectAttempts + "/4)…",
+                        backoffMs);
                     return;
                 }
                 if (stage == 0) {
@@ -1078,7 +1185,7 @@ final class MobilePlayerController {
                 } else {
                     String msg = buildPlaybackErrorDetail(error);
                     ThemeDialogs.showMessage(activity, "!", "Playback Error",
-                        currentTitle + "\n\n" + msg,
+                        currentTitle + " (" + reasonTag + ")\n\n" + msg,
                         "RETRY", () -> startPlaybackAttempt(currentTitle, currentUrl, 0, false, isVod, expectedDurMs, 0L, false),
                         null, null,
                         "CLOSE PLAYER", () -> {
