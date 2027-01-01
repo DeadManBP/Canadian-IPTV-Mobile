@@ -1940,30 +1940,90 @@ public class MainActivity extends Activity implements MobilePlayerController.Hos
     }
 
     // ---- MY LIST (FAVOURITES) ----
+    private static String loadMobileFavSortMode(SharedPreferences prefs) {
+        String saved = prefs.getString("fav_sort_mode", "");
+        if ("category".equals(saved) || "az".equals(saved) || "za".equals(saved)) return saved;
+        return prefs.getBoolean("sort_descending", false) ? "za" : "az";
+    }
+
     private void showFavouritesScreen() {
         LinearLayout layout = new LinearLayout(this);
         layout.setOrientation(LinearLayout.VERTICAL);
         layout.setPadding(dp(12), dp(10), dp(12), 0);
+
+        SharedPreferences prefs = MobileCatalogEngine.prefs(this);
+        Set<String> favNames = MobileCatalogEngine.loadFavourites(this);
+        String sortMode = loadMobileFavSortMode(prefs);
+
+        ArrayList<String[]> entries = new ArrayList<>(); // [name, url, logo, sid, src, kind(0=SERIES,1=MOVIE,2=LIVE)]
+        int seriesCnt = 0, movieCnt = 0, liveCnt = 0;
+        for (String name : favNames) {
+            String url = prefs.getString("url_" + name, "");
+            String logo = prefs.getString("fav_logo_" + name, "");
+            String sid = prefs.getString("fav_id_" + name, "");
+            String src = prefs.getString("fav_src_" + name, "");
+            boolean isSeries = "TV Show".equalsIgnoreCase(src) || "Series".equalsIgnoreCase(src)
+                || url.startsWith("m3u_series:") || (!url.isEmpty() && !url.contains("://"));
+            boolean isMovie = !isSeries && ("Movie".equalsIgnoreCase(src) || url.contains("/movie/"));
+            String kind = isSeries ? "0" : (isMovie ? "1" : "2");
+            if (isSeries) seriesCnt++;
+            else if (isMovie) movieCnt++;
+            else liveCnt++;
+            entries.add(new String[]{name, url, logo, sid, src, kind});
+        }
+
+        if ("category".equals(sortMode)) {
+            entries.sort((a, b) -> {
+                int r = a[5].compareTo(b[5]);
+                return r != 0 ? r : MobileCatalogEngine.naturalChannelCompare(a[0], b[0]);
+            });
+        } else if ("za".equals(sortMode)) {
+            entries.sort((a, b) -> MobileCatalogEngine.naturalChannelCompare(b[0], a[0]));
+        } else {
+            entries.sort((a, b) -> MobileCatalogEngine.naturalChannelCompare(a[0], b[0]));
+        }
 
         LinearLayout hdr = new LinearLayout(this);
         hdr.setOrientation(LinearLayout.HORIZONTAL);
         hdr.setGravity(Gravity.CENTER_VERTICAL);
         layout.addView(hdr, lp(-1, -2, 0, 8));
 
-        SharedPreferences prefs = MobileCatalogEngine.prefs(this);
-        Set<String> favNames = MobileCatalogEngine.loadFavourites(this);
-        TextView titleTxt = ThemeDialogs.text(this, "My List (" + favNames.size() + ")", 18, ThemeDialogs.WHITE, true);
-        hdr.addView(titleTxt, new LinearLayout.LayoutParams(0, -2, 1f));
+        LinearLayout titleCol = new LinearLayout(this);
+        titleCol.setOrientation(LinearLayout.VERTICAL);
+        hdr.addView(titleCol, new LinearLayout.LayoutParams(0, -2, 1f));
+        titleCol.addView(ThemeDialogs.text(this, "My List (" + entries.size() + ")", 18, ThemeDialogs.WHITE, true));
+        if (!entries.isEmpty()) {
+            StringBuilder subSb = new StringBuilder();
+            if (seriesCnt > 0) subSb.append(seriesCnt).append(seriesCnt == 1 ? " TV Show" : " TV Shows");
+            if (movieCnt > 0) {
+                if (subSb.length() > 0) subSb.append(" • ");
+                subSb.append(movieCnt).append(movieCnt == 1 ? " Movie" : " Movies");
+            }
+            if (liveCnt > 0) {
+                if (subSb.length() > 0) subSb.append(" • ");
+                subSb.append(liveCnt).append(" Live TV");
+            }
+            titleCol.addView(ThemeDialogs.text(this, subSb.toString(), 11, ThemeDialogs.MUTED, false), lp(-1, -2, 2, 0));
+        }
 
-        boolean desc = prefs.getBoolean("sort_descending", false);
-        TextView sortBtn = miniActionChip(desc ? "Z-A" : "A-Z", ThemeDialogs.PANEL_LIGHT, ThemeDialogs.DIVIDER);
+        String chipLabel = "category".equals(sortMode) ? "↕ Category" : ("za".equals(sortMode) ? "↕ Z-A" : "↕ A-Z");
+        TextView sortBtn = miniActionChip(chipLabel, ThemeDialogs.PANEL_LIGHT, ThemeDialogs.DIVIDER);
         sortBtn.setOnClickListener(v -> {
-            prefs.edit().putBoolean("sort_descending", !desc).apply();
-            showFavouritesScreen();
+            String[] labels = {
+                "📂  By Category (TV Shows → Movies → Live TV)",
+                "Title (A–Z)",
+                "Title (Z–A)"
+            };
+            String[] keys = {"category", "az", "za"};
+            int curIdx = "category".equals(sortMode) ? 0 : ("za".equals(sortMode) ? 2 : 1);
+            ThemeDialogs.showMenu(this, "↕", "Sort My List", labels, curIdx, idx -> {
+                prefs.edit().putString("fav_sort_mode", keys[idx]).apply();
+                showFavouritesScreen();
+            }, "CANCEL");
         });
         hdr.addView(sortBtn);
 
-        if (favNames.isEmpty()) {
+        if (entries.isEmpty()) {
             layout.addView(ThemeDialogs.text(this,
                 "Nothing saved yet. Tap ☆ on any channel, Free TV stream, movie, or TV show to save it here.",
                 14, ThemeDialogs.MUTED, false), lp(-1, -2, 16, 12));
@@ -1971,19 +2031,14 @@ public class MainActivity extends Activity implements MobilePlayerController.Hos
             return;
         }
 
-        ArrayList<String> names = new ArrayList<>(favNames);
-        names.sort((a, b) -> desc
-            ? MobileCatalogEngine.naturalChannelCompare(b, a)
-            : MobileCatalogEngine.naturalChannelCompare(a, b));
-
         ListView lv = new ListView(this);
         lv.setDivider(new ColorDrawable(ThemeDialogs.DIVIDER));
         lv.setDividerHeight(1);
         layout.addView(lv, new LinearLayout.LayoutParams(-1, 0, 1f));
 
         BaseAdapter adapter = new BaseAdapter() {
-            @Override public int getCount() { return names.size(); }
-            @Override public Object getItem(int pos) { return names.get(pos); }
+            @Override public int getCount() { return entries.size(); }
+            @Override public Object getItem(int pos) { return entries.get(pos); }
             @Override public long getItemId(int pos) { return pos; }
             @Override public View getView(int pos, View convertView, ViewGroup parent) {
                 ChannelHolder h;
@@ -1993,15 +2048,14 @@ public class MainActivity extends Activity implements MobilePlayerController.Hos
                 } else {
                     h = (ChannelHolder) convertView.getTag();
                 }
-                String name = names.get(pos);
-                String url = prefs.getString("url_" + name, "");
-                String logo = prefs.getString("fav_logo_" + name, "");
-                String sid = prefs.getString("fav_id_" + name, "");
-                String src = prefs.getString("fav_src_" + name, "");
-
-                boolean isSeries = "TV Show".equalsIgnoreCase(src) || "Series".equalsIgnoreCase(src)
-                    || url.startsWith("m3u_series:") || (!url.isEmpty() && !url.contains("://"));
-                boolean isMovie = !isSeries && ("Movie".equalsIgnoreCase(src) || url.contains("/movie/"));
+                String[] it = entries.get(pos);
+                String name = it[0];
+                String url = it[1];
+                String logo = it[2];
+                String sid = it[3];
+                String src = it[4];
+                boolean isSeries = "0".equals(it[5]);
+                boolean isMovie = "1".equals(it[5]);
 
                 h.title.setText(name);
                 engine.loadLogoInto(MainActivity.this, h.logo, name, logo, 42);
@@ -2012,17 +2066,33 @@ public class MainActivity extends Activity implements MobilePlayerController.Hos
                     showFavouritesScreen();
                 });
 
+                h.catBadge.setVisibility(View.VISIBLE);
                 if (isSeries) {
+                    h.catBadge.setText("TV SHOW");
+                    GradientDrawable cbg = ThemeDialogs.round(MainActivity.this, ThemeDialogs.RED_DARK, 5);
+                    cbg.setStroke(dp(1), ThemeDialogs.RED);
+                    h.catBadge.setBackground(cbg);
+                    h.catBadge.setTextColor(ThemeDialogs.WHITE);
                     h.now.setText("TV Show • Tap to view seasons & episodes");
                     h.next.setText(src);
                     h.info.setVisibility(View.GONE);
                 } else if (isMovie) {
+                    h.catBadge.setText("MOVIE");
+                    GradientDrawable cbg = ThemeDialogs.round(MainActivity.this, ThemeDialogs.PANEL_LIGHT, 5);
+                    cbg.setStroke(dp(1), ThemeDialogs.DIVIDER);
+                    h.catBadge.setBackground(cbg);
+                    h.catBadge.setTextColor(ThemeDialogs.WHITE);
                     PlaylistStore.VodProgress vp = PlaylistStore.getVodProgress(prefs, url);
                     h.now.setText(vp != null && vp.watched ? "Movie • ✓ Watched"
                         : (vp != null && vp.hasResumePoint() ? "Movie • ▶ Resume " + PlaylistStore.formatDurationMs(vp.positionMs) : "Movie • On Demand"));
                     h.next.setText(src);
                     h.info.setVisibility(View.GONE);
                 } else {
+                    h.catBadge.setText("LIVE TV");
+                    GradientDrawable cbg = ThemeDialogs.round(MainActivity.this, ThemeDialogs.BG, 5);
+                    cbg.setStroke(dp(1), ThemeDialogs.DIVIDER);
+                    h.catBadge.setBackground(cbg);
+                    h.catBadge.setTextColor(ThemeDialogs.MUTED);
                     h.info.setVisibility(View.VISIBLE);
                     engine.bindCompactEpg(MainActivity.this, MainActivity.this, h.now, h.next,
                         url, sid, src.isEmpty() ? "Saved live channel" : ("Live • " + src));
@@ -2034,14 +2104,13 @@ public class MainActivity extends Activity implements MobilePlayerController.Hos
         lv.setAdapter(adapter);
 
         lv.setOnItemClickListener((p, v, pos, id) -> {
-            String name = names.get(pos);
-            String url = prefs.getString("url_" + name, "");
-            String logo = prefs.getString("fav_logo_" + name, "");
-            String sid = prefs.getString("fav_id_" + name, "");
-            String src = prefs.getString("fav_src_" + name, "");
-            boolean isSeries = "TV Show".equalsIgnoreCase(src) || "Series".equalsIgnoreCase(src)
-                || url.startsWith("m3u_series:") || (!url.isEmpty() && !url.contains("://"));
-            boolean isMovie = !isSeries && ("Movie".equalsIgnoreCase(src) || url.contains("/movie/"));
+            String[] it = entries.get(pos);
+            String name = it[0];
+            String url = it[1];
+            String logo = it[2];
+            String sid = it[3];
+            boolean isSeries = "0".equals(it[5]);
+            boolean isMovie = "1".equals(it[5]);
             if (isSeries) {
                 openSeriesDetail(name, sid.isEmpty() ? url : sid, logo, "FAV");
             } else if (isMovie) {
@@ -2921,6 +2990,7 @@ public class MainActivity extends Activity implements MobilePlayerController.Hos
         TextView title;
         TextView now;
         TextView next;
+        TextView catBadge;
         TextView info;
         TextView star;
     }
@@ -2960,6 +3030,15 @@ public class MainActivity extends Activity implements MobilePlayerController.Hos
         next.setEllipsize(TextUtils.TruncateAt.END);
         mid.addView(next);
         h.next = next;
+
+        TextView catBadge = ThemeDialogs.text(this, "", 9, ThemeDialogs.WHITE, true);
+        catBadge.setPadding(dp(6), dp(2), dp(6), dp(2));
+        catBadge.setSingleLine(true);
+        catBadge.setVisibility(View.GONE);
+        LinearLayout.LayoutParams cbLp = new LinearLayout.LayoutParams(-2, -2);
+        cbLp.leftMargin = dp(6);
+        row.addView(catBadge, cbLp);
+        h.catBadge = catBadge;
 
         TextView info = ThemeDialogs.text(this, "ⓘ", 15, ThemeDialogs.MUTED, true);
         info.setGravity(Gravity.CENTER);
