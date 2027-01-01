@@ -773,9 +773,9 @@ final class MobilePlayerController {
             | DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS
             | DefaultTsPayloadReaderFactory.FLAG_ENABLE_HDMV_DTS_AUDIO_STREAMS;
         DefaultExtractorsFactory extractorsFactory = new DefaultExtractorsFactory()
-            .setTsExtractorMode(TsExtractor.MODE_MULTI_PMT)
+            .setTsExtractorMode(TsExtractor.MODE_SINGLE_PMT)
             .setTsExtractorFlags(tsFlags)
-            .setTsExtractorTimestampSearchBytes(2 * 1024 * 1024);
+            .setTsExtractorTimestampSearchBytes(isVod ? 2 * 1024 * 1024 : TsExtractor.DEFAULT_TIMESTAMP_SEARCH_BYTES);
         LoadErrorHandlingPolicy liveAwareErrorPolicy = new DefaultLoadErrorHandlingPolicy() {
             @Override public int getMinimumLoadableRetryCount(int dataType) {
                 if (!isVod && dataType == C.DATA_TYPE_MEDIA_PROGRESSIVE_LIVE) {
@@ -1016,8 +1016,16 @@ final class MobilePlayerController {
                                 && liveSessionReconnectTotal < MAX_LIVE_RECONNECTS_PER_SESSION) {
                             liveAutoReconnectAttempts++;
                             liveSessionReconnectTotal++;
-                            scheduleLiveReconnect(currentTitle, currentUrl, recoveryStage,
-                                "Stream stalled buffering — reconnecting (" + liveAutoReconnectAttempts + "/4)…", 700L);
+                            boolean noVideoYet = player.getVideoFormat() == null && pos <= 0L;
+                            String hlsAlt = (!isHlsStreamUrl(currentUrl) && liveAutoReconnectAttempts >= 2 && noVideoYet)
+                                ? PlaylistStore.rewriteLiveOutputFormat(currentUrl, "m3u8") : currentUrl;
+                            if (hlsAlt != null && !hlsAlt.equals(currentUrl)) {
+                                scheduleLiveReconnect(currentTitle, hlsAlt, recoveryStage,
+                                    "No tracks on .ts — switching stream to HLS (.m3u8)…", 700L);
+                            } else {
+                                scheduleLiveReconnect(currentTitle, currentUrl, recoveryStage,
+                                    "Stream stalled buffering — reconnecting (" + liveAutoReconnectAttempts + "/4)…", 700L);
+                            }
                             return;
                         }
                     } else {
@@ -1111,6 +1119,25 @@ final class MobilePlayerController {
                         player.play();
                         return;
                     }
+                }
+                if (error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED
+                        && (currentTitle.contains("Ⓨ") || currentUrl.toLowerCase(Locale.ROOT).contains("youtube.com/")
+                        || currentUrl.toLowerCase(Locale.ROOT).contains("youtu.be/"))) {
+                    final String webUrl = currentUrl;
+                    close();
+                    host.onPlaybackErrorExit();
+                    ThemeDialogs.showMessage(activity, "▶", "YouTube / Web Stream",
+                        currentTitle + " links to a YouTube webpage rather than a direct IPTV stream.\n\nOpen it in YouTube instead?",
+                        "OPEN IN YOUTUBE", () -> {
+                            try {
+                                activity.startActivity(new android.content.Intent(android.content.Intent.ACTION_VIEW, Uri.parse(webUrl)));
+                            } catch (Throwable ignored) {
+                                Toast.makeText(activity, "No app available to open link", Toast.LENGTH_SHORT).show();
+                            }
+                        },
+                        null, null,
+                        "CLOSE", null);
+                    return;
                 }
                 if (isSampleQueueMappingError(error) && hlsDisableChunklessUrls.add(currentUrl)) {
                     if (!isVod) {
