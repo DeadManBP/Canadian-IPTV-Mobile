@@ -27,6 +27,8 @@ final class ArchiveVodEngine {
         {"silent_films", "Silent Cinema", "collection:silent_films"},
         {"cartoons", "Cartoons", "(collection:classic_cartoons OR collection:more_animation)"},
         {"classic_tv", "Vintage TV", "collection:classic_tv"},
+        {"classic_sitcoms", "Classic Sitcoms", "(collection:classic_tv AND (licenseurl:*publicdomain* OR licenseurl:*zero*) AND (subject:sitcom OR subject:\"situation comedy\" OR title:(\"Beverly Hillbillies\" OR \"The Lucy Show\" OR \"Lucy\" OR \"Andy Griffith\" OR \"Ozzie\" OR \"Burns and Allen\" OR \"Jack Benny\" OR \"Dick Van Dyke\" OR \"Petticoat Junction\" OR \"My Little Margie\" OR \"Life with Elizabeth\" OR \"Date with the Angels\" OR \"Abbott and Costello\" OR \"I Married Joan\" OR \"Steptoe\" OR \"Topper\" OR \"Beulah\" OR \"Dusty's Trail\" OR \"Make Room for Daddy\" OR \"McHale\" OR \"Green Acres\" OR \"Dennis the Menace\" OR \"Mister Ed\" OR \"Bachelor Father\" OR \"Our Miss Brooks\")) AND NOT year:[1978 TO 2030] AND NOT title:promo)"},
+        {"pd_wrestling", "PD & Indie Wrestling", "(identifier:(GMoWV2-Digiview-PDDisc OR sportsbeamswrestlingthrills OR 88064-wrestling-vwr OR \"the-fat-and-lean-wrestling-match-1900-nouvelles-luttes-extravagantes-directed-by-georges-melies\" OR \"the-wrestler-1974\" OR RacketGirls1951 OR TheManlyArts OR 621211TheJackBennyProgramS13e11JackRefereesAWrestlingMatch OR 6msIyPuUrODjuTSo6hNPFylXQkli5v OR yaIkY59TRTpSBnQfg7al9vpIlG1iMg OR \"doctor-of-doom-1963-full-movie\" OR \"el-santo-vs-la-invasion-de-los-marcianos-1967-pelicula-completa\") OR (collection:community_media AND (title:\"Powerhouse Wrestling\" OR title:\"Championship Wrestling\" OR title:\"New World Wrestling\" OR title:\"Wrestling From Japan\" OR subject:\"pro wrestling\" OR subject:\"professional wrestling\") AND (licenseurl:*creativecommons* OR licenseurl:*publicdomain* OR licenseurl:*zero*)))"},
         {"prelinger", "Documentaries", "collection:prelinger"}
     };
 
@@ -184,7 +186,10 @@ final class ArchiveVodEngine {
         return m.find() ? m.group(1) : "";
     }
 
-    private static String collectionLabelFromDoc(Object rawCol, String fallback) {
+    private static String collectionLabelFromDoc(Object rawCol, String fallback, String selectedColId) {
+        if ("classic_sitcoms".equals(selectedColId) || "pd_wrestling".equals(selectedColId)) {
+            return fallback;
+        }
         ArrayList<String> cols = new ArrayList<>();
         if (rawCol instanceof JSONArray) {
             JSONArray a = (JSONArray) rawCol;
@@ -193,7 +198,7 @@ final class ArchiveVodEngine {
             cols.add(String.valueOf(rawCol));
         }
         for (String[] spec : COLLECTIONS) {
-            if ("all".equals(spec[0])) continue;
+            if ("all".equals(spec[0]) || "classic_sitcoms".equals(spec[0]) || "pd_wrestling".equals(spec[0])) continue;
             for (String c : cols) {
                 String low = c.toLowerCase(Locale.ROOT);
                 if (low.equals(spec[0].toLowerCase(Locale.ROOT))
@@ -243,7 +248,7 @@ final class ArchiveVodEngine {
                     }
                 }
                 JSONObject cachedObj = new JSONObject(new String(bytes, StandardCharsets.UTF_8));
-                SearchResult parsed = parseSearchJson(cachedObj, findCollection(collectionId)[1], start);
+                SearchResult parsed = parseSearchJson(cachedObj, findCollection(collectionId)[1], start, collectionId);
                 searchMemoryCache.put(cacheKey, new CachedSearch(diskFile.lastModified(), parsed));
                 return parsed;
             } catch (Exception ignored) { }
@@ -260,17 +265,18 @@ final class ArchiveVodEngine {
                 .append("\") OR description:(\"").append(safePhrase).append("\"))");
         }
 
+        int pageNum = (start / Math.max(1, rows)) + 1;
         String url = "https://archive.org/advancedsearch.php?q="
             + URLEncoder.encode(qBuilder.toString(), "UTF-8")
             + "&fl[]=identifier&fl[]=title&fl[]=year&fl[]=date&fl[]=description&fl[]=creator&fl[]=downloads&fl[]=avg_rating&fl[]=collection"
             + "&sort[]=" + URLEncoder.encode(apiSortFor(sortKey), "UTF-8")
             + "&rows=" + rows
-            + "&start=" + start
+            + "&page=" + pageNum
             + "&output=json";
 
         String raw = MobileCatalogEngine.httpGet(url);
         JSONObject root = new JSONObject(raw);
-        SearchResult res = parseSearchJson(root, spec[1], start);
+        SearchResult res = parseSearchJson(root, spec[1], start, collectionId);
         searchMemoryCache.put(cacheKey, new CachedSearch(System.currentTimeMillis(), res));
 
         if (cleanQ.isEmpty() && start == 0) {
@@ -281,7 +287,7 @@ final class ArchiveVodEngine {
         return res;
     }
 
-    private static SearchResult parseSearchJson(JSONObject root, String colFallback, int start) {
+    private static SearchResult parseSearchJson(JSONObject root, String colFallback, int start, String selectedColId) {
         JSONObject resp = root.optJSONObject("response");
         int numFound = resp != null ? resp.optInt("numFound", 0) : 0;
         JSONArray docs = resp != null ? resp.optJSONArray("docs") : null;
@@ -300,7 +306,7 @@ final class ArchiveVodEngine {
                 long downloads = d.optLong("downloads", 0L);
                 double rating = d.optDouble("avg_rating", 0.0);
                 if (Double.isNaN(rating)) rating = 0.0;
-                String colLabel = collectionLabelFromDoc(d.opt("collection"), colFallback);
+                String colLabel = collectionLabelFromDoc(d.opt("collection"), colFallback, selectedColId);
                 items.add(new ArchiveItem(id, title, year, desc, creator, downloads, rating, colLabel));
             }
         }
