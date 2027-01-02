@@ -114,6 +114,12 @@ public class MainActivity extends Activity implements MobilePlayerController.Hos
     private String searchScope = "ALL";
     private String searchQuery = "";
 
+    private String freeVodCol = "all";
+    private String freeVodSort = "popular";
+    private String freeVodQuery = "";
+    private final ArrayList<ArchiveVodEngine.ArchiveItem> freeVodItems = new ArrayList<>();
+    private int freeVodTotalFound = 0;
+
     private final ArrayList<MobileCatalogEngine.SeriesEpisode> activeSeriesQueue = new ArrayList<>();
     private int activeSeriesEpIndex = -1;
     private String activeSeriesName = "";
@@ -192,6 +198,8 @@ public class MainActivity extends Activity implements MobilePlayerController.Hos
         updatePlayerLayout(player != null && player.isOpen(), player != null && player.isFullscreen());
         if ("VOD".equals(currentSection)) {
             renderVodScreen(vodSeriesMode);
+        } else if ("FREE_VOD".equals(currentSection)) {
+            showFreeVodScreen();
         }
     }
 
@@ -371,6 +379,7 @@ public class MainActivity extends Activity implements MobilePlayerController.Hos
         addBottomNavTab("HOME", "⌂\nHome");
         addBottomNavTab("GUIDE", "▦\nGuide");
         addBottomNavTab("FREE", "◈\nFree TV");
+        addBottomNavTab("FREE_VOD", "🎞\nFree VOD");
         addBottomNavTab("VOD", "▶\nVOD");
         addBottomNavTab("FAV", "★\nMy List");
 
@@ -410,11 +419,11 @@ public class MainActivity extends Activity implements MobilePlayerController.Hos
         View indicator = new View(this);
         indicator.setBackgroundColor(ThemeDialogs.RED);
         indicator.setVisibility(View.INVISIBLE);
-        tab.addView(indicator, new LinearLayout.LayoutParams(dp(28), dp(3)));
+        tab.addView(indicator, new LinearLayout.LayoutParams(dp(24), dp(3)));
 
-        TextView lbl = ThemeDialogs.text(this, text, 11, ThemeDialogs.MUTED, false);
+        TextView lbl = ThemeDialogs.text(this, text, 10, ThemeDialogs.MUTED, false);
         lbl.setGravity(Gravity.CENTER);
-        lbl.setPadding(dp(2), dp(6), dp(2), dp(8));
+        lbl.setPadding(dp(1), dp(6), dp(1), dp(8));
         tab.addView(lbl, new LinearLayout.LayoutParams(-1, -2));
 
         tab.setOnClickListener(v -> showSection(id));
@@ -453,7 +462,7 @@ public class MainActivity extends Activity implements MobilePlayerController.Hos
         }
         currentSection = section;
         if ("HOME".equals(section) || "GUIDE".equals(section) || "FREE".equals(section)
-                || "VOD".equals(section) || "FAV".equals(section)) {
+                || "FREE_VOD".equals(section) || "VOD".equals(section) || "FAV".equals(section)) {
             MobileCatalogEngine.prefs(this).edit().putString("last_visited_section", section).apply();
         }
         updateBottomNavSelection(section);
@@ -461,6 +470,7 @@ public class MainActivity extends Activity implements MobilePlayerController.Hos
             case "HOME": showHomeScreen(); break;
             case "GUIDE": showGuideScreen(); break;
             case "FREE": showFreeTvGateThenScreen(); break;
+            case "FREE_VOD": showFreeVodScreen(); break;
             case "VOD": showVodScreen(vodSeriesMode); break;
             case "FAV": showFavouritesScreen(); break;
             case "SEARCH": showSearchScreen(); break;
@@ -723,7 +733,8 @@ public class MainActivity extends Activity implements MobilePlayerController.Hos
         body.addView(ThemeDialogs.text(this, "SECTIONS", 12, ThemeDialogs.MUTED, true), lp(-1, -2, 4, 8));
 
         addHomeCard(body, "▦  TV Guide", "Live channels with Now/Next guide, catch-up & favourites", () -> showSection("GUIDE"));
-        addHomeCard(body, "◈  Free TV & FAST", "Canadian FTA + Pluto TV, Plex, Samsung TV Plus & Country/Language menus", () -> showSection("FREE"));
+        addHomeCard(body, "◈  Free TV (US & Canada)", "Canada & US live FTA + Pluto TV, Plex, Samsung TV Plus & Language menus", () -> showSection("FREE"));
+        addHomeCard(body, "🎞  Free VOD (Archive)", "Public-domain movies, vintage TV & sci-fi classics from Archive.org", () -> showSection("FREE_VOD"));
         addHomeCard(body, "▶  Movies & TV Shows", "Poster grid, 7 sorting options, season picker & watch progress", () -> showSection("VOD"));
         addHomeCard(body, "★  My List", "Saved channels, movies, and TV shows with live Now Playing info", () -> showSection("FAV"));
         addHomeCard(body, "⇄  Playlists & Device Sync", "Manage Xtream/M3U playlists, Backup JSON, Clipboard, URL & QR Setup", () -> showSection("SOURCES"));
@@ -1072,9 +1083,10 @@ public class MainActivity extends Activity implements MobilePlayerController.Hos
     private void showFreeStreamsNoticeDialog(boolean openAfter) {
         SharedPreferences p = MobileCatalogEngine.prefs(this);
         ThemeDialogs.showMessage(this, "◈", "Free Streams & Open Sources",
-            "Canadian IPTV Mobile only indexes known open, free-to-air (FTA), and publicly accessible ad-supported FAST sources (such as Free-TV Canada, iptv-org, Pluto TV, Plex, Samsung TV Plus, and DistroTV).\n\n"
+            "Canadian IPTV Mobile only indexes known open, free-to-air (FTA), and publicly accessible US & Canada ad-supported FAST sources (Free-TV Canada, iptv-org CA/US, Pluto TV, Plex, Samsung TV Plus, Roku & Xumo).\n\n"
                 + "• Availability varies by region and broadcaster geo-restrictions.\n"
-                + "• Use Health Check anytime to flag or hide offline streams.\n\n"
+                + "• Use Health Check anytime to flag or hide offline streams.\n"
+                + "• Public-domain movies & classic shows live separately in Free VOD (Archive).\n\n"
                 + "Choose your Free TV source mode:",
             "ALL OPEN + FAST", () -> {
                 p.edit().putBoolean("free_streams_notice_accepted", true)
@@ -1204,16 +1216,13 @@ public class MainActivity extends Activity implements MobilePlayerController.Hos
             basePool.add(fc);
         }
 
-        // Country counts
+        // Country counts (Canada & United States only)
         LinkedHashMap<String, String> countryNames = new LinkedHashMap<>();
         LinkedHashMap<String, Integer> countryCounts = new LinkedHashMap<>();
         countryNames.put("CA", "Canada");
         countryNames.put("US", "United States");
-        countryNames.put("UK", "United Kingdom");
-        countryNames.put("FR", "France");
-        countryNames.put("AU", "Australia");
         for (MobileCatalogEngine.FreeChannel fc : basePool) {
-            countryNames.putIfAbsent(fc.countryCode, fc.countryLabel);
+            if (!countryNames.containsKey(fc.countryCode)) continue;
             countryCounts.put(fc.countryCode, countryCounts.getOrDefault(fc.countryCode, 0) + 1);
         }
         ArrayList<String> countryOrder = new ArrayList<>();
@@ -1443,6 +1452,361 @@ public class MainActivity extends Activity implements MobilePlayerController.Hos
                 Toast.makeText(this, fc.name + (ok ? ": Online" : ": Offline"), Toast.LENGTH_SHORT).show();
             });
         });
+    }
+
+    // ---- FREE VOD (INTERNET ARCHIVE) ----
+    private void showArchiveNoticeDialog() {
+        ThemeDialogs.showMessage(this, "🎞", "Free VOD • Internet Archive",
+            "Canadian IPTV Mobile streams Free VOD titles directly from curated Public Domain & Open-Access collections at Archive.org "
+                + "(Feature Films, Sci-Fi & Horror, Film Noir, Comedy, Silent Cinema, Cartoons, Vintage TV, and Prelinger Archives).\n\n"
+                + "• Compatibility: Only H.264 / MPEG4 (.mp4) streams are indexed for reliable playback.\n"
+                + "• Subtitles: OpenSubtitles v3 automatically uses each Archive title and year to match subtitles.\n"
+                + "• Note: Mirror speeds vary across vintage community transfers.",
+            "OK", null);
+    }
+
+    private void openArchiveItemAndPlay(String title, String rawId, String yearHint) {
+        String cleanId = (rawId == null ? "" : rawId).replaceFirst("(?i)^archive_item:", "").trim();
+        if (cleanId.isEmpty()) {
+            Toast.makeText(this, "Missing Archive.org item ID", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        Toast.makeText(this, "Resolving playable MP4 from Archive.org…", Toast.LENGTH_SHORT).show();
+        engine.catalogExecutor.execute(() -> {
+            try {
+                ArchiveVodEngine.ItemMetadata meta = ArchiveVodEngine.fetchItemMetadata(cleanId);
+                String resolvedTitle = (meta.title != null && !meta.title.isEmpty()) ? meta.title : title;
+                String resolvedYear = (meta.year != null && !meta.year.isEmpty()) ? meta.year : (yearHint == null ? "" : yearHint);
+                for (ArchiveVodEngine.PlayableFile pf : meta.files) {
+                    if (!resolvedYear.isEmpty()) {
+                        engine.vodYearHintByUrl.put(pf.url, resolvedYear);
+                    }
+                }
+                runOnUiThread(() -> {
+                    if (isFinishing()) return;
+                    if (meta.files.isEmpty()) {
+                        ThemeDialogs.showMessage(this, "🎞", resolvedTitle,
+                            "No compatible H.264 / MPEG4 (.mp4) video files were found in this Archive.org item.",
+                            "OK", null);
+                        return;
+                    }
+                    if (meta.files.size() == 1) {
+                        ArchiveVodEngine.PlayableFile only = meta.files.get(0);
+                        activeSeriesQueue.clear();
+                        activeSeriesEpIndex = -1;
+                        activeSeriesName = "";
+                        playVodStream(resolvedTitle, only.url, only.durationSec > 0 ? only.durationSec * 1000L : 0L, -1L);
+                        return;
+                    }
+                    SharedPreferences prefs = MobileCatalogEngine.prefs(this);
+                    String[] labels = new String[meta.files.size()];
+                    for (int i = 0; i < meta.files.size(); i++) {
+                        ArchiveVodEngine.PlayableFile pf = meta.files.get(i);
+                        String extra = ArchiveVodEngine.formatFileMeta(pf);
+                        PlaylistStore.VodProgress vp = PlaylistStore.getVodProgress(prefs, pf.url);
+                        String tag = "";
+                        if (vp != null && vp.watched) tag = " [✓ Watched]";
+                        else if (vp != null && vp.hasResumePoint()) tag = " [▶ " + PlaylistStore.formatDurationMs(vp.positionMs) + "]";
+                        labels[i] = (i + 1) + ". " + pf.label + tag + (extra.isEmpty() ? "" : "\n    " + extra);
+                    }
+                    ThemeDialogs.showMenu(this, "🎞", resolvedTitle + " (" + meta.files.size() + " files)", labels, -1, idx -> {
+                        ArchiveVodEngine.PlayableFile chosen = meta.files.get(idx);
+                        activeSeriesQueue.clear();
+                        for (int q = 0; q < meta.files.size(); q++) {
+                            ArchiveVodEngine.PlayableFile f = meta.files.get(q);
+                            activeSeriesQueue.add(new MobileCatalogEngine.SeriesEpisode(
+                                f.label, f.url, "Archive", q + 1, f.durationSec > 0 ? f.durationSec * 1000L : 0L));
+                        }
+                        activeSeriesName = resolvedTitle;
+                        activeSeriesEpIndex = idx;
+                        playVodStream(resolvedTitle + " • " + chosen.label, chosen.url,
+                            chosen.durationSec > 0 ? chosen.durationSec * 1000L : 0L, -1L);
+                    }, "CANCEL");
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> {
+                    if (isFinishing()) return;
+                    ThemeDialogs.showMessage(this, "🎞", title,
+                        e.getMessage() != null ? e.getMessage() : "Could not load Archive.org item metadata.",
+                        "OK", null);
+                });
+            }
+        });
+    }
+
+    private void showArchiveItemOptions(ArchiveVodEngine.ArchiveItem item, Runnable onFavChanged) {
+        boolean isFav = MobileCatalogEngine.isFavourite(this, item.title);
+        String[] opts = {
+            "▶  Play / Select Video Files",
+            isFav ? "☆  Remove from My List" : "★  Add to My List",
+            "ⓘ  Synopsis & Archive Details"
+        };
+        ThemeDialogs.showMenu(this, "🎞", item.title + (item.year.isEmpty() ? "" : " (" + item.year + ")"), opts, -1, idx -> {
+            if (idx == 0) {
+                openArchiveItemAndPlay(item.title, item.identifier, item.year);
+            } else if (idx == 1) {
+                MobileCatalogEngine.setChannelFavourite(this, item.title,
+                    "archive_item:" + item.identifier, item.posterUrl, item.year, "Free VOD", !isFav);
+                Toast.makeText(this, isFav ? "Removed from My List" : "Added to My List ★", Toast.LENGTH_SHORT).show();
+                if (onFavChanged != null) onFavChanged.run();
+            } else if (idx == 2) {
+                StringBuilder sb = new StringBuilder();
+                if (!item.year.isEmpty()) sb.append("Year: ").append(item.year).append("\n");
+                if (!item.collectionLabel.isEmpty()) sb.append("Collection: ").append(item.collectionLabel).append("\n");
+                if (!item.creator.isEmpty()) sb.append("Creator: ").append(item.creator).append("\n");
+                if (item.downloads > 0L) sb.append("Downloads: ").append(item.downloads).append("\n");
+                if (item.avgRating > 0.05) sb.append("Rating: ★ ").append(String.format(Locale.US, "%.1f", item.avgRating)).append("\n");
+                sb.append("Item ID: ").append(item.identifier).append("\n\n");
+                sb.append(item.description.isEmpty() ? "Public domain / open-access media hosted by Archive.org." : item.description);
+                ThemeDialogs.showMessage(this, "ⓘ", item.title, sb.toString(), "OK", null);
+            }
+        }, "CLOSE");
+    }
+
+    private void showFreeVodScreen() {
+        LinearLayout layout = new LinearLayout(this);
+        layout.setOrientation(LinearLayout.VERTICAL);
+        layout.setPadding(dp(12), dp(10), dp(12), 0);
+
+        // Header
+        LinearLayout hdr = new LinearLayout(this);
+        hdr.setOrientation(LinearLayout.HORIZONTAL);
+        hdr.setGravity(Gravity.CENTER_VERTICAL);
+        layout.addView(hdr, lp(-1, -2, 0, 8));
+
+        TextView titleTxt = ThemeDialogs.text(this, "Free VOD • Archive", 18, ThemeDialogs.WHITE, true);
+        hdr.addView(titleTxt, new LinearLayout.LayoutParams(0, -2, 1f));
+
+        LinearLayout.LayoutParams hp = new LinearLayout.LayoutParams(-2, -2);
+        hp.rightMargin = dp(6);
+        TextView infoBtn = miniActionChip("ⓘ Info", ThemeDialogs.PANEL_LIGHT, ThemeDialogs.DIVIDER);
+        infoBtn.setOnClickListener(v -> showArchiveNoticeDialog());
+        hdr.addView(infoBtn, hp);
+
+        TextView sortBtn = miniActionChip("↕ " + ArchiveVodEngine.sortLabel(freeVodSort, true), ThemeDialogs.RED_DARK, ThemeDialogs.RED);
+        hdr.addView(sortBtn, hp);
+
+        TextView refreshBtn = miniActionChip("↻", ThemeDialogs.PANEL_LIGHT, ThemeDialogs.DIVIDER);
+        hdr.addView(refreshBtn);
+
+        // Search row
+        LinearLayout searchRow = new LinearLayout(this);
+        searchRow.setOrientation(LinearLayout.HORIZONTAL);
+        searchRow.setGravity(Gravity.CENTER_VERTICAL);
+        layout.addView(searchRow, lp(-1, -2, 0, 8));
+
+        EditText searchEt = styledInput("Search Archive.org movies & classic TV...", false);
+        searchEt.setText(freeVodQuery);
+        searchEt.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
+        searchRow.addView(searchEt, new LinearLayout.LayoutParams(0, dp(40), 1f));
+
+        TextView goBtn = miniActionChip("Go", ThemeDialogs.RED_DARK, ThemeDialogs.RED);
+        LinearLayout.LayoutParams gp = new LinearLayout.LayoutParams(-2, dp(40));
+        gp.leftMargin = dp(6);
+        searchRow.addView(goBtn, gp);
+
+        // Collections strip
+        HorizontalScrollView cScroll = new HorizontalScrollView(this);
+        cScroll.setHorizontalScrollBarEnabled(false);
+        layout.addView(cScroll, lp(-1, -2, 0, 6));
+        LinearLayout colStrip = new LinearLayout(this);
+        colStrip.setOrientation(LinearLayout.HORIZONTAL);
+        cScroll.addView(colStrip, new ViewGroup.LayoutParams(-2, -2));
+
+        // Status + Load more header strip
+        LinearLayout subRow = new LinearLayout(this);
+        subRow.setOrientation(LinearLayout.HORIZONTAL);
+        subRow.setGravity(Gravity.CENTER_VERTICAL);
+        layout.addView(subRow, lp(-1, -2, 0, 6));
+
+        TextView statusTxt = ThemeDialogs.text(this, "Loading Archive.org classics…", 12, ThemeDialogs.MUTED, false);
+        subRow.addView(statusTxt, new LinearLayout.LayoutParams(0, -2, 1f));
+
+        TextView loadMoreBtn = miniActionChip("+ More", ThemeDialogs.PANEL_LIGHT, ThemeDialogs.DIVIDER);
+        loadMoreBtn.setVisibility(View.GONE);
+        subRow.addView(loadMoreBtn);
+
+        GridView grid = new GridView(this);
+        int widthDp = Math.round(getResources().getDisplayMetrics().widthPixels / getResources().getDisplayMetrics().density);
+        int cols = widthDp >= 820 ? 5 : (widthDp >= 560 ? 4 : 3);
+        grid.setNumColumns(cols);
+        grid.setHorizontalSpacing(dp(8));
+        grid.setVerticalSpacing(dp(10));
+        grid.setStretchMode(GridView.STRETCH_COLUMN_WIDTH);
+        grid.setPadding(0, 0, 0, dp(14));
+        grid.setClipToPadding(false);
+        layout.addView(grid, new LinearLayout.LayoutParams(-1, 0, 1f));
+
+        setContentChild(layout);
+
+        int screenW = getResources().getDisplayMetrics().widthPixels;
+        final int cardW = Math.max(dp(96), (screenW - dp(24) - dp(8) * (cols - 1)) / cols);
+        final int posterH = (int) (cardW * 1.45f);
+        final int[] reqSeq = {0};
+
+        final BaseAdapter adapter = new BaseAdapter() {
+            @Override public int getCount() { return freeVodItems.size(); }
+            @Override public Object getItem(int pos) { return freeVodItems.get(pos); }
+            @Override public long getItemId(int pos) { return pos; }
+            @Override public View getView(int pos, View convertView, ViewGroup parent) {
+                PosterHolder h;
+                if (convertView == null) {
+                    convertView = buildPosterCard(cardW, posterH, h = new PosterHolder());
+                    convertView.setTag(h);
+                } else {
+                    h = (PosterHolder) convertView.getTag();
+                }
+                ArchiveVodEngine.ArchiveItem it = freeVodItems.get(pos);
+                boolean isFav = MobileCatalogEngine.isFavourite(MainActivity.this, it.title);
+                h.title.setText(it.title + (isFav ? " ★" : ""));
+                String plays = ArchiveVodEngine.formatPlays(it.downloads);
+                h.sub.setText((it.year.isEmpty() ? "" : it.year + " • ")
+                    + it.collectionLabel + (plays.isEmpty() ? "" : " • " + plays));
+
+                if (it.avgRating > 0.1) {
+                    h.badge.setVisibility(View.VISIBLE);
+                    h.badge.setText("★ " + String.format(Locale.US, "%.1f", it.avgRating));
+                } else {
+                    h.badge.setVisibility(View.GONE);
+                }
+                h.progressTxt.setVisibility(View.GONE);
+                engine.loadPosterInto(MainActivity.this, h.img, h.fallback, it.title, it.posterUrl, cardW, posterH);
+                return convertView;
+            }
+        };
+        grid.setAdapter(adapter);
+
+        final Runnable[] renderCollectionsRef = {null};
+        final java.util.function.BiConsumer<Boolean, Boolean> loadArchive = (append, forceNet) -> {
+            int seq = ++reqSeq[0];
+            if (renderCollectionsRef[0] != null) renderCollectionsRef[0].run();
+            if ("__FAV__".equals(freeVodCol)) {
+                SharedPreferences prefs = MobileCatalogEngine.prefs(this);
+                Set<String> favs = MobileCatalogEngine.loadFavourites(this);
+                String qLow = freeVodQuery.trim().toLowerCase(Locale.ROOT);
+                freeVodItems.clear();
+                for (String name : favs) {
+                    String u = prefs.getString("url_" + name, "");
+                    String src = prefs.getString("fav_src_" + name, "");
+                    if (!ArchiveVodEngine.isArchiveFavourite(u, src)) continue;
+                    String id = u.replaceFirst("(?i)^archive_item:", "").trim();
+                    if (!qLow.isEmpty() && !name.toLowerCase(Locale.ROOT).contains(qLow)
+                            && !id.toLowerCase(Locale.ROOT).contains(qLow)) continue;
+                    String yr = prefs.getString("fav_id_" + name, "");
+                    freeVodItems.add(new ArchiveVodEngine.ArchiveItem(id, name, yr,
+                        "Saved in My List from Internet Archive", "", 0L, 0.0, "Saved Free VOD"));
+                }
+                freeVodTotalFound = freeVodItems.size();
+                adapter.notifyDataSetChanged();
+                loadMoreBtn.setVisibility(View.GONE);
+                statusTxt.setText(freeVodItems.isEmpty()
+                    ? "No Free VOD titles saved yet. Long-press any title to save it."
+                    : freeVodItems.size() + " saved Free VOD titles");
+                return;
+            }
+
+            if (!append) {
+                statusTxt.setText("Loading Archive.org titles…");
+                loadMoreBtn.setVisibility(View.GONE);
+            } else {
+                statusTxt.setText("Loading more Archive.org titles…");
+            }
+            int offset = append ? freeVodItems.size() : 0;
+            engine.catalogExecutor.execute(() -> {
+                try {
+                    ArchiveVodEngine.SearchResult res = ArchiveVodEngine.search(
+                        this, freeVodCol, freeVodSort, freeVodQuery, offset, 60, forceNet);
+                    runOnUiThread(() -> {
+                        if (isFinishing() || !"FREE_VOD".equals(currentSection) || seq != reqSeq[0]) return;
+                        if (!append) freeVodItems.clear();
+                        LinkedHashMap<String, Boolean> seen = new LinkedHashMap<>();
+                        for (ArchiveVodEngine.ArchiveItem cur : freeVodItems) seen.put(cur.identifier, Boolean.TRUE);
+                        for (ArchiveVodEngine.ArchiveItem nItem : res.items) {
+                            if (!seen.containsKey(nItem.identifier)) {
+                                seen.put(nItem.identifier, Boolean.TRUE);
+                                freeVodItems.add(nItem);
+                            }
+                        }
+                        freeVodTotalFound = res.numFound;
+                        adapter.notifyDataSetChanged();
+                        if (freeVodItems.isEmpty()) {
+                            statusTxt.setText("No matching public-domain titles found.");
+                        } else {
+                            statusTxt.setText("Showing " + freeVodItems.size()
+                                + (freeVodTotalFound > freeVodItems.size() ? " of " + freeVodTotalFound : "")
+                                + " • Internet Archive");
+                        }
+                        loadMoreBtn.setVisibility(freeVodItems.size() < freeVodTotalFound ? View.VISIBLE : View.GONE);
+                    });
+                } catch (Exception e) {
+                    runOnUiThread(() -> {
+                        if (isFinishing() || !"FREE_VOD".equals(currentSection) || seq != reqSeq[0]) return;
+                        statusTxt.setText("Archive.org error: " + (e.getMessage() != null ? e.getMessage() : "network failure"));
+                    });
+                }
+            });
+        };
+
+        renderCollectionsRef[0] = () -> {
+            colStrip.removeAllViews();
+            LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(-2, -2);
+            cp.rightMargin = dp(6);
+            TextView favChip = chipPill("★ My List", "__FAV__".equals(freeVodCol));
+            favChip.setOnClickListener(v -> { freeVodCol = "__FAV__"; loadArchive.accept(false, false); });
+            colStrip.addView(favChip, cp);
+            for (String[] spec : ArchiveVodEngine.COLLECTIONS) {
+                TextView c = chipPill(spec[1], spec[0].equals(freeVodCol));
+                c.setOnClickListener(v -> { freeVodCol = spec[0]; loadArchive.accept(false, false); });
+                colStrip.addView(c, cp);
+            }
+        };
+
+        sortBtn.setOnClickListener(v -> {
+            String[] labels = new String[ArchiveVodEngine.SORT_OPTIONS.length];
+            int curIdx = 0;
+            for (int i = 0; i < ArchiveVodEngine.SORT_OPTIONS.length; i++) {
+                labels[i] = ArchiveVodEngine.SORT_OPTIONS[i][1];
+                if (ArchiveVodEngine.SORT_OPTIONS[i][0].equals(freeVodSort)) curIdx = i;
+            }
+            ThemeDialogs.showMenu(this, "↕", "Sort Free VOD", labels, curIdx, idx -> {
+                freeVodSort = ArchiveVodEngine.SORT_OPTIONS[idx][0];
+                sortBtn.setText("↕ " + ArchiveVodEngine.sortLabel(freeVodSort, true));
+                loadArchive.accept(false, false);
+            }, "CANCEL");
+        });
+
+        Runnable submitSearch = () -> {
+            freeVodQuery = searchEt.getText().toString().trim();
+            loadArchive.accept(false, false);
+        };
+        goBtn.setOnClickListener(v -> submitSearch.run());
+        searchEt.setOnEditorActionListener((v, actId, ev) -> {
+            if (actId == EditorInfo.IME_ACTION_SEARCH) {
+                submitSearch.run();
+                return true;
+            }
+            return false;
+        });
+        refreshBtn.setOnClickListener(v -> {
+            ArchiveVodEngine.clearMemoryCaches();
+            loadArchive.accept(false, true);
+        });
+        loadMoreBtn.setOnClickListener(v -> loadArchive.accept(true, false));
+
+        grid.setOnItemClickListener((p, v, pos, id) -> {
+            ArchiveVodEngine.ArchiveItem it = freeVodItems.get(pos);
+            openArchiveItemAndPlay(it.title, it.identifier, it.year);
+        });
+        grid.setOnItemLongClickListener((p, v, pos, id) -> {
+            ArchiveVodEngine.ArchiveItem it = freeVodItems.get(pos);
+            showArchiveItemOptions(it, () -> {
+                if ("__FAV__".equals(freeVodCol)) loadArchive.accept(false, false);
+                else adapter.notifyDataSetChanged();
+            });
+            return true;
+        });
+
+        loadArchive.accept(false, false);
     }
 
     // ---- VOD MOVIES & TV SHOWS POSTER GRID ----
@@ -1962,9 +2326,10 @@ public class MainActivity extends Activity implements MobilePlayerController.Hos
             String logo = prefs.getString("fav_logo_" + name, "");
             String sid = prefs.getString("fav_id_" + name, "");
             String src = prefs.getString("fav_src_" + name, "");
-            boolean isSeries = "TV Show".equalsIgnoreCase(src) || "Series".equalsIgnoreCase(src)
-                || url.startsWith("m3u_series:") || (!url.isEmpty() && !url.contains("://"));
-            boolean isMovie = !isSeries && ("Movie".equalsIgnoreCase(src) || url.contains("/movie/"));
+            boolean isArchive = ArchiveVodEngine.isArchiveFavourite(url, src);
+            boolean isSeries = !isArchive && ("TV Show".equalsIgnoreCase(src) || "Series".equalsIgnoreCase(src)
+                || url.startsWith("m3u_series:") || (!url.isEmpty() && !url.contains("://")));
+            boolean isMovie = isArchive || (!isSeries && ("Movie".equalsIgnoreCase(src) || url.contains("/movie/")));
             String kind = isSeries ? "0" : (isMovie ? "1" : "2");
             if (isSeries) seriesCnt++;
             else if (isMovie) movieCnt++;
@@ -2077,14 +2442,19 @@ public class MainActivity extends Activity implements MobilePlayerController.Hos
                     h.next.setText(src);
                     h.info.setVisibility(View.GONE);
                 } else if (isMovie) {
-                    h.catBadge.setText("MOVIE");
+                    boolean isArch = ArchiveVodEngine.isArchiveFavourite(url, src);
+                    h.catBadge.setText(isArch ? "FREE VOD" : "MOVIE");
                     GradientDrawable cbg = ThemeDialogs.round(MainActivity.this, ThemeDialogs.PANEL_LIGHT, 5);
                     cbg.setStroke(dp(1), ThemeDialogs.DIVIDER);
                     h.catBadge.setBackground(cbg);
                     h.catBadge.setTextColor(ThemeDialogs.WHITE);
-                    PlaylistStore.VodProgress vp = PlaylistStore.getVodProgress(prefs, url);
-                    h.now.setText(vp != null && vp.watched ? "Movie • ✓ Watched"
-                        : (vp != null && vp.hasResumePoint() ? "Movie • ▶ Resume " + PlaylistStore.formatDurationMs(vp.positionMs) : "Movie • On Demand"));
+                    if (isArch) {
+                        h.now.setText("Free VOD" + (sid.isEmpty() ? "" : " • " + sid) + " • Internet Archive");
+                    } else {
+                        PlaylistStore.VodProgress vp = PlaylistStore.getVodProgress(prefs, url);
+                        h.now.setText(vp != null && vp.watched ? "Movie • ✓ Watched"
+                            : (vp != null && vp.hasResumePoint() ? "Movie • ▶ Resume " + PlaylistStore.formatDurationMs(vp.positionMs) : "Movie • On Demand"));
+                    }
                     h.next.setText(src);
                     h.info.setVisibility(View.GONE);
                 } else {
@@ -2109,10 +2479,13 @@ public class MainActivity extends Activity implements MobilePlayerController.Hos
             String url = it[1];
             String logo = it[2];
             String sid = it[3];
+            String src = it[4];
             boolean isSeries = "0".equals(it[5]);
             boolean isMovie = "1".equals(it[5]);
             if (isSeries) {
                 openSeriesDetail(name, sid.isEmpty() ? url : sid, logo, "FAV");
+            } else if (ArchiveVodEngine.isArchiveFavourite(url, src)) {
+                openArchiveItemAndPlay(name, url, sid);
             } else if (isMovie) {
                 activeSeriesQueue.clear();
                 activeSeriesEpIndex = -1;
@@ -2244,6 +2617,19 @@ public class MainActivity extends Activity implements MobilePlayerController.Hos
                         }
                     }
                 }
+                if ("ALL".equals(scope) || "FREE_VOD".equals(scope)) {
+                    try {
+                        ArchiveVodEngine.SearchResult ar = ArchiveVodEngine.search(
+                            this, "all", "popular", searchQuery, 0,
+                            "FREE_VOD".equals(scope) ? 40 : 12, false);
+                        for (ArchiveVodEngine.ArchiveItem ai : ar.items) {
+                            String sub = "Internet Archive" + (ai.year.isEmpty() ? "" : " • " + ai.year)
+                                + (ai.collectionLabel.isEmpty() ? "" : " • " + ai.collectionLabel);
+                            hits.add(new SearchEntry(ai.title, sub, "archive_item:" + ai.identifier,
+                                ai.posterUrl, "FREE VOD", true, false));
+                        }
+                    } catch (Exception ignored) { }
+                }
                 if ("ALL".equals(scope) || "MOVIES".equals(scope)) {
                     MobileCatalogEngine.VodCatalogResult mv = engine.fetchVodCatalog(this, false, false);
                     for (MobileCatalogEngine.VodItem it : mv.items) {
@@ -2276,7 +2662,7 @@ public class MainActivity extends Activity implements MobilePlayerController.Hos
             });
         };
 
-        String[][] scopes = {{"ALL", "All"}, {"LIVE", "Live TV"}, {"FREE", "Free TV"}, {"MOVIES", "Movies"}, {"SERIES", "TV Shows"}};
+        String[][] scopes = {{"ALL", "All"}, {"LIVE", "Live TV"}, {"FREE", "Free TV"}, {"FREE_VOD", "Free VOD"}, {"MOVIES", "Movies"}, {"SERIES", "TV Shows"}};
         Runnable renderScopeChips = new Runnable() {
             @Override public void run() {
                 scopeStrip.removeAllViews();
@@ -2306,7 +2692,9 @@ public class MainActivity extends Activity implements MobilePlayerController.Hos
 
         lv.setOnItemClickListener((p, v, pos, id) -> {
             SearchEntry se = results.get(pos);
-            if (se.isSeries) {
+            if ("FREE VOD".equals(se.typeBadge) || (se.urlOrSeriesId != null && se.urlOrSeriesId.startsWith("archive_item:"))) {
+                openArchiveItemAndPlay(se.title, se.urlOrSeriesId, "");
+            } else if (se.isSeries) {
                 openSeriesDetail(se.title, se.urlOrSeriesId, se.logoUrl, "SEARCH");
             } else if (se.isMovie) {
                 activeSeriesQueue.clear();

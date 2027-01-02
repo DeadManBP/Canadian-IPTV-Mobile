@@ -309,13 +309,15 @@ final class MobileCatalogEngine {
         vodYearHintByUrl.clear();
         vodImdbHintByUrl.clear();
         vodSeriesHintByUrl.clear();
+        ArchiveVodEngine.clearMemoryCaches();
         try {
             File[] files = ctx.getCacheDir().listFiles();
             if (files != null) {
                 for (File f : files) {
                     String n = f.getName();
                     if (n.startsWith("live_channels_") || n.startsWith("vod_")
-                            || n.startsWith("free_tv_") || n.startsWith("m3u_")) {
+                            || n.startsWith("free_tv_") || n.startsWith("m3u_")
+                            || n.startsWith("archive_vod_")) {
                         f.delete();
                     }
                 }
@@ -969,7 +971,7 @@ final class MobileCatalogEngine {
         if (!forceRefresh && freeTvCatalogCache != null && !freeTvCatalogCache.channels.isEmpty()) {
             return freeTvCatalogCache;
         }
-        File cacheFile = new File(ctx.getCacheDir(), "free_tv_catalog_v3.json");
+        File cacheFile = new File(ctx.getCacheDir(), "free_tv_catalog_v4.json");
         if (!forceRefresh && cacheFile.exists() && cacheFile.length() > 100
                 && System.currentTimeMillis() - cacheFile.lastModified() < 6L * 60L * 60L * 1000L) {
             FreeTvCatalogData cached = readFreeTvCache(cacheFile);
@@ -981,33 +983,42 @@ final class MobileCatalogEngine {
 
         LinkedHashMap<String, FreeChannel> byUrl = new LinkedHashMap<>();
 
-        // 1. Free-TV curated Canada list (Markdown)
+        // 1. Free-TV curated Canada list (Markdown, fallback M3U8)
         try {
             String md = httpGet("https://raw.githubusercontent.com/Free-TV/IPTV/master/lists/canada.md");
             parseFreeTvMarkdown(md, "CA", "Canada", "English / French", byUrl);
         } catch (Exception ignored) { }
 
-        // 2. iptv-org Canada
-        try {
-            String caM3u = httpGet("https://iptv-org.github.io/iptv/countries/ca.m3u");
-            parseFreeM3u(caM3u, "CA", "Canada", byUrl);
-        } catch (Exception ignored) { }
-
-        // 3. iptv-org US, UK, AU + International Index (captures Pluto TV, Plex, Samsung TV Plus, Tubi, Roku & countries)
-        String[][] majorCountries = {
-            {"US", "United States", "https://iptv-org.github.io/iptv/countries/us.m3u"},
-            {"UK", "United Kingdom", "https://iptv-org.github.io/iptv/countries/uk.m3u"},
-            {"FR", "France", "https://iptv-org.github.io/iptv/countries/fr.m3u"},
-            {"AU", "Australia", "https://iptv-org.github.io/iptv/countries/au.m3u"}
+        // 2. iptv-org Canada & United States public channels
+        String[][] northAmericaCountries = {
+            {"CA", "Canada", "https://iptv-org.github.io/iptv/countries/ca.m3u"},
+            {"US", "United States", "https://iptv-org.github.io/iptv/countries/us.m3u"}
         };
-        for (String[] mc : majorCountries) {
+        for (String[] mc : northAmericaCountries) {
             try {
                 String body = httpGet(mc[2]);
-                parseFreeM3u(body, mc[0], mc[1], byUrl);
+                parseFreeM3u(body, mc[0], mc[1], "", byUrl);
             } catch (Exception ignored) { }
         }
 
-        // 4. iptv-org language-tagged & global feeds (enrich language tags + FAST sources)
+        // 3. Dedicated Canada & US FAST playlists (Pluto TV, Samsung TV Plus, Plex, Roku, Xumo; DRM Tubi excluded)
+        String[][] usCaFastSources = {
+            {"CA", "Canada", "Pluto TV", "https://iptv-org.github.io/iptv/sources/ca_pluto.m3u"},
+            {"US", "United States", "Pluto TV", "https://iptv-org.github.io/iptv/sources/us_pluto.m3u"},
+            {"CA", "Canada", "Samsung TV Plus", "https://iptv-org.github.io/iptv/sources/ca_samsung.m3u"},
+            {"US", "United States", "Samsung TV Plus", "https://iptv-org.github.io/iptv/sources/us_samsung.m3u"},
+            {"US", "United States", "Plex", "https://iptv-org.github.io/iptv/sources/us_plex.m3u"},
+            {"US", "United States", "Roku Channel", "https://iptv-org.github.io/iptv/sources/us_roku.m3u"},
+            {"US", "United States", "Xumo Play", "https://iptv-org.github.io/iptv/sources/us_xumo.m3u"}
+        };
+        for (String[] fs : usCaFastSources) {
+            try {
+                String body = httpGet(fs[3]);
+                parseFreeM3u(body, fs[0], fs[1], fs[2], byUrl);
+            } catch (Exception ignored) { }
+        }
+
+        // 4. Enrich language metadata strictly for existing CA/US feeds (never import extra global channels)
         try {
             String langM3u = httpGet("https://iptv-org.github.io/iptv/index.language.m3u");
             parseFreeM3uLanguageEnrich(langM3u, byUrl);
@@ -1020,7 +1031,7 @@ final class MobileCatalogEngine {
         }
 
         ArrayList<FreeChannel> list = new ArrayList<>(byUrl.values());
-        FreeTvCatalogData result = new FreeTvCatalogData(list, list.size() + " open & FAST channels");
+        FreeTvCatalogData result = new FreeTvCatalogData(list, list.size() + " US & Canada open & FAST channels");
         freeTvCatalogCache = result;
         writeFreeTvCache(cacheFile, result);
         return result;
@@ -1051,7 +1062,7 @@ final class MobileCatalogEngine {
         }
     }
 
-    private void parseFreeM3u(String m3u, String defaultCode, String defaultCountry,
+    private void parseFreeM3u(String m3u, String defaultCode, String defaultCountry, String forcedFastProvider,
             LinkedHashMap<String, FreeChannel> byUrl) {
         if (m3u == null || m3u.isEmpty()) return;
         String[] lines = m3u.split("\\r?\\n");
@@ -1074,17 +1085,22 @@ final class MobileCatalogEngine {
                 if (!cc.isEmpty()) curCountry = cc.toUpperCase(Locale.ROOT);
             } else if (!line.startsWith("#")) {
                 if (!curName.isEmpty() && line.startsWith("http") && !isWebPageStreamUrl(curName, line)) {
-                    String fast = classifyFastProvider(curName, curGroup, line);
-                    String lang = normalizeFreeLanguage(curLang, curName, curCountry);
-                    String cCode = curCountry.isEmpty() ? defaultCode : curCountry;
-                    String cLabel = countryDisplayName(cCode, defaultCountry);
-                    FreeChannel existing = byUrl.get(line);
-                    if (existing == null) {
-                        byUrl.put(line, new FreeChannel(curName, cCode, cLabel, lang, fast, curGroup, line, curLogo));
-                    } else if ((existing.language.isEmpty() || "Other".equals(existing.language)) && !lang.isEmpty()) {
-                        byUrl.put(line, new FreeChannel(existing.name, existing.countryCode, existing.countryLabel,
-                            lang, fast.isEmpty() ? existing.fastProvider : fast, existing.group, line,
-                            existing.logo.isEmpty() ? curLogo : existing.logo));
+                    String detectedFast = classifyFastProvider(curName, curGroup, line);
+                    String fast = forcedFastProvider != null && !forcedFastProvider.isEmpty() ? forcedFastProvider : detectedFast;
+                    if (!"Tubi TV".equals(detectedFast) && !"Tubi TV".equals(fast)) {
+                        String cCode = ("CA".equals(curCountry) || "US".equals(curCountry)) ? curCountry : defaultCode;
+                        if ("CA".equals(cCode) || "US".equals(cCode)) {
+                            String lang = normalizeFreeLanguage(curLang, curName, cCode);
+                            String cLabel = countryDisplayName(cCode, defaultCountry);
+                            FreeChannel existing = byUrl.get(line);
+                            if (existing == null) {
+                                byUrl.put(line, new FreeChannel(curName, cCode, cLabel, lang, fast, curGroup, line, curLogo));
+                            } else if ((existing.language.isEmpty() || "Other".equals(existing.language)) && !lang.isEmpty()) {
+                                byUrl.put(line, new FreeChannel(existing.name, existing.countryCode, existing.countryLabel,
+                                    lang, fast.isEmpty() ? existing.fastProvider : fast, existing.group, line,
+                                    existing.logo.isEmpty() ? curLogo : existing.logo));
+                            }
+                        }
                     }
                 }
                 curName = "";
@@ -1100,7 +1116,6 @@ final class MobileCatalogEngine {
         if (m3u == null || m3u.isEmpty()) return;
         String[] lines = m3u.split("\\r?\\n");
         String curName = "", curLogo = "", curGroup = "General", curCountry = "", curLang = "";
-        int addedExtra = 0;
         for (String raw : lines) {
             String line = raw.trim();
             if (line.isEmpty()) continue;
@@ -1114,21 +1129,17 @@ final class MobileCatalogEngine {
                 curLang = m3uAttr(line, "tvg-language");
             } else if (!line.startsWith("#")) {
                 if (!curName.isEmpty() && line.startsWith("http")) {
-                    String fast = classifyFastProvider(curName, curGroup, line);
-                    String lang = normalizeFreeLanguage(curLang, curName, curCountry);
                     FreeChannel existing = byUrl.get(line);
                     if (existing != null) {
-                        byUrl.put(line, new FreeChannel(
-                            existing.name, existing.countryCode, existing.countryLabel,
-                            lang.isEmpty() ? existing.language : lang,
-                            fast.isEmpty() ? existing.fastProvider : fast,
-                            existing.group, line, existing.logo.isEmpty() ? curLogo : existing.logo));
-                    } else if (!fast.isEmpty() || (!curCountry.isEmpty() && addedExtra < 1800)) {
-                        String code = curCountry.isEmpty() ? "INTL" : curCountry;
-                        String cLabel = countryDisplayName(code, code);
-                        byUrl.put(line, new FreeChannel(curName, code, cLabel,
-                            lang.isEmpty() ? "Multilingual" : lang, fast, curGroup, line, curLogo));
-                        addedExtra++;
+                        String fast = classifyFastProvider(curName, curGroup, line);
+                        if (!"Tubi TV".equals(fast)) {
+                            String lang = normalizeFreeLanguage(curLang, curName, existing.countryCode);
+                            byUrl.put(line, new FreeChannel(
+                                existing.name, existing.countryCode, existing.countryLabel,
+                                lang.isEmpty() ? existing.language : lang,
+                                fast.isEmpty() ? existing.fastProvider : fast,
+                                existing.group, line, existing.logo.isEmpty() ? curLogo : existing.logo));
+                        }
                     }
                 }
                 curName = ""; curLogo = ""; curGroup = "General"; curCountry = ""; curLang = "";
