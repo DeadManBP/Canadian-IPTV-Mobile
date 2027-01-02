@@ -1457,8 +1457,8 @@ public class MainActivity extends Activity implements MobilePlayerController.Hos
     // ---- FREE VOD (INTERNET ARCHIVE) ----
     private void showArchiveNoticeDialog() {
         ThemeDialogs.showMessage(this, "🎞", "Free VOD • Internet Archive",
-            "Canadian IPTV Mobile streams Free VOD titles directly from curated Public Domain & Open-Access collections at Archive.org "
-                + "(Feature Films, Sci-Fi & Horror, Film Noir, Comedy, Silent Cinema, Cartoons, Vintage TV, and Prelinger Archives).\n\n"
+            "Canadian IPTV Mobile streams Free VOD titles directly from curated Public Domain & Creative Commons / Open-Access collections at Archive.org "
+                + "(Feature Films, Sci-Fi & Horror, Film Noir, Comedy, Silent Cinema, Cartoons, Vintage TV, Classic Sitcoms, PD & Indie Wrestling, and Prelinger Archives).\n\n"
                 + "• Compatibility: Only H.264 / MPEG4 (.mp4) streams are indexed for reliable playback.\n"
                 + "• Subtitles: OpenSubtitles v3 automatically uses each Archive title and year to match subtitles.\n"
                 + "• Note: Mirror speeds vary across vintage community transfers.",
@@ -1595,7 +1595,7 @@ public class MainActivity extends Activity implements MobilePlayerController.Hos
         searchRow.setGravity(Gravity.CENTER_VERTICAL);
         layout.addView(searchRow, lp(-1, -2, 0, 8));
 
-        EditText searchEt = styledInput("Search Archive.org movies & classic TV...", false);
+        EditText searchEt = styledInput("Search Archive.org (Chaplin, Lucy, Wrestling…)", false);
         searchEt.setText(freeVodQuery);
         searchEt.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
         searchRow.addView(searchEt, new LinearLayout.LayoutParams(0, dp(40), 1f));
