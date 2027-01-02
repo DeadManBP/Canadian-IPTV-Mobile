@@ -29,7 +29,11 @@ final class ArchiveVodEngine {
         {"classic_tv", "Vintage TV", "collection:classic_tv"},
         {"classic_sitcoms", "Classic Sitcoms", "(collection:classic_tv AND (licenseurl:*publicdomain* OR licenseurl:*zero*) AND (subject:sitcom OR subject:\"situation comedy\" OR title:(\"Beverly Hillbillies\" OR \"The Lucy Show\" OR \"Lucy\" OR \"Andy Griffith\" OR \"Ozzie\" OR \"Burns and Allen\" OR \"Jack Benny\" OR \"Dick Van Dyke\" OR \"Petticoat Junction\" OR \"My Little Margie\" OR \"Life with Elizabeth\" OR \"Date with the Angels\" OR \"Abbott and Costello\" OR \"I Married Joan\" OR \"Steptoe\" OR \"Topper\" OR \"Beulah\" OR \"Dusty's Trail\" OR \"Make Room for Daddy\" OR \"McHale\" OR \"Green Acres\" OR \"Dennis the Menace\" OR \"Mister Ed\" OR \"Bachelor Father\" OR \"Our Miss Brooks\")) AND NOT year:[1978 TO 2030] AND NOT title:promo)"},
         {"pd_wrestling", "PD & Indie Wrestling", "(identifier:(GMoWV2-Digiview-PDDisc OR sportsbeamswrestlingthrills OR 88064-wrestling-vwr OR \"the-fat-and-lean-wrestling-match-1900-nouvelles-luttes-extravagantes-directed-by-georges-melies\" OR \"the-wrestler-1974\" OR RacketGirls1951 OR TheManlyArts OR 621211TheJackBennyProgramS13e11JackRefereesAWrestlingMatch OR 6msIyPuUrODjuTSo6hNPFylXQkli5v OR yaIkY59TRTpSBnQfg7al9vpIlG1iMg OR \"doctor-of-doom-1963-full-movie\" OR \"el-santo-vs-la-invasion-de-los-marcianos-1967-pelicula-completa\") OR (collection:community_media AND (title:\"Powerhouse Wrestling\" OR title:\"Championship Wrestling\" OR title:\"New World Wrestling\" OR title:\"Wrestling From Japan\" OR subject:\"pro wrestling\" OR subject:\"professional wrestling\") AND (licenseurl:*creativecommons* OR licenseurl:*publicdomain* OR licenseurl:*zero*)))"},
-        {"prelinger", "Documentaries", "collection:prelinger"}
+        {"prelinger", "Documentaries", "collection:prelinger"},
+        {"yt_all", "📺 YouTube Free Shows", "yt_all"},
+        {"yt_fluffy", "🎤 Gabriel Iglesias", "yt_fluffy"},
+        {"yt_wwe_vault", "🏆 WWE Vault", "yt_wwe_vault"},
+        {"yt_wcw", "⚡ WCW Official", "yt_wcw"}
     };
 
     static final String[][] SORT_OPTIONS = {
@@ -138,6 +142,9 @@ final class ArchiveVodEngine {
     }
 
     static String posterUrlFor(String identifier) {
+        if (YouTubeVodEngine.isYouTubeItem(identifier)) {
+            return YouTubeVodEngine.posterUrlForVideoId(identifier);
+        }
         try {
             return "https://archive.org/services/img/" + URLEncoder.encode(identifier, "UTF-8").replace("+", "%20");
         } catch (Exception e) {
@@ -145,11 +152,16 @@ final class ArchiveVodEngine {
         }
     }
 
+    static boolean isYouTubeItem(String rawId) {
+        return YouTubeVodEngine.isYouTubeItem(rawId);
+    }
+
     static boolean isArchiveFavourite(String url, String sourceLabel) {
         String u = url == null ? "" : url.toLowerCase(Locale.ROOT);
         String s = sourceLabel == null ? "" : sourceLabel.toLowerCase(Locale.ROOT);
-        return u.startsWith("archive_item:") || u.contains("archive.org/download/")
-            || s.contains("free vod") || s.contains("archive");
+        return u.startsWith("archive_item:") || u.startsWith("yt_video:")
+            || u.contains("archive.org/download/")
+            || s.contains("free vod") || s.contains("archive") || s.contains("youtube");
     }
 
     static String sortLabel(String key, boolean shortForm) {
@@ -226,6 +238,11 @@ final class ArchiveVodEngine {
 
     static SearchResult search(Context ctx, String collectionId, String sortKey, String query,
             int start, int rows, boolean forceRefresh) throws Exception {
+        if (YouTubeVodEngine.isYouTubeCollection(collectionId)) {
+            YouTubeVodEngine.FetchResult yr = YouTubeVodEngine.search(
+                ctx, collectionId, sortKey, query, start, rows, forceRefresh);
+            return new SearchResult(yr.items, yr.totalCount, start);
+        }
         String cleanQ = query == null ? "" : query.trim();
         String cacheKey = collectionId + "|" + sortKey + "|" + cleanQ.toLowerCase(Locale.ROOT) + "|" + start + "|" + rows;
         CachedSearch mem = searchMemoryCache.get(cacheKey);
