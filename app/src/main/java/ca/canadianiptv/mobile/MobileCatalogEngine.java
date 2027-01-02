@@ -1161,6 +1161,35 @@ final class MobileCatalogEngine {
         return "";
     }
 
+    static boolean isClassicTvOrGameShowFreeChannel(FreeChannel fc) {
+        if (fc == null) return false;
+        String hay = ((fc.name == null ? "" : fc.name) + " "
+            + (fc.group == null ? "" : fc.group) + " "
+            + (fc.fastProvider == null ? "" : fc.fastProvider)).toLowerCase(Locale.ROOT);
+        if (hay.contains("stingray") || hay.contains("vevo") || hay.contains("mtv classic")
+                || hay.contains("classic rock") || hay.contains("classical") || hay.contains("classica (")) {
+            return false;
+        }
+        if (fc.group != null && fc.group.toLowerCase(Locale.ROOT).contains("music")) {
+            return false;
+        }
+        return hay.contains("game show") || hay.contains("price is right") || hay.contains("barker era")
+            || hay.contains("jeopardy") || hay.contains("wheel of fortune") || hay.contains("family feud")
+            || hay.contains("sitcom") || hay.contains("tv land") || hay.contains("cheers")
+            || hay.contains("frasier") || hay.contains("married with children") || hay.contains("family ties")
+            || hay.contains("three's company") || hay.contains("happy days") || hay.contains("90210")
+            || hay.contains("degrassi") || hay.contains("i love lucy") || hay.contains("beverly hillbillies")
+            || hay.contains("andy griffith") || hay.contains("hogan's heroes") || hay.contains("love boat")
+            || hay.contains("matlock") || hay.contains("perry mason") || hay.contains("twilight zone")
+            || hay.contains("doctor who classic") || hay.contains("midsomer murders") || hay.contains("johnny carson")
+            || hay.contains("carol burnett") || hay.contains("pbs retro")
+            || hay.contains("classic tv") || hay.contains("retro action") || hay.contains("retro crime")
+            || hay.contains("retro kid") || hay.contains("90s kids") || hay.contains("90's kids")
+            || hay.contains("90s throwback") || hay.contains("80s rewind") || hay.contains("70s cinema")
+            || hay.contains("bet classics") || hay.contains("bet throwbacks") || hay.contains("cinevault 80s")
+            || hay.contains("cinevault westerns") || hay.contains("classic movie") || hay.contains("classic cinema");
+    }
+
     static String normalizeFreeLanguage(String rawLang, String name, String countryCode) {
         if (rawLang != null && !rawLang.trim().isEmpty()) {
             String first = rawLang.split("[;,]")[0].trim();

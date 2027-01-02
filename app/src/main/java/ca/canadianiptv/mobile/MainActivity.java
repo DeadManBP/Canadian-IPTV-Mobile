@@ -1320,22 +1320,32 @@ public class MainActivity extends Activity implements MobilePlayerController.Hos
                     langStrip.addView(chip, lp);
                 }
 
-                // Pool matching Country + Language -> FAST provider chips
+                // Pool matching Country + Language -> FAST provider & Classic TV chips
                 LinkedHashMap<String, Integer> provCounts = new LinkedHashMap<>();
+                int classicCount = 0;
                 for (MobileCatalogEngine.FreeChannel fc : countryPool) {
                     if (!selectedFreeLanguage.isEmpty() && !selectedFreeLanguage.equals(fc.language)) continue;
                     String pTag = fc.fastProvider.isEmpty() ? "Public / FTA" : fc.fastProvider;
                     provCounts.put(pTag, provCounts.getOrDefault(pTag, 0) + 1);
+                    if (MobileCatalogEngine.isClassicTvOrGameShowFreeChannel(fc)) classicCount++;
                 }
-                if (!selectedFreeProvider.isEmpty() && !provCounts.containsKey(selectedFreeProvider)) {
+                if ("__CLASSIC_TV_GAMES__".equals(selectedFreeProvider)) {
+                    if (classicCount == 0) selectedFreeProvider = "";
+                } else if (!selectedFreeProvider.isEmpty() && !provCounts.containsKey(selectedFreeProvider)) {
                     selectedFreeProvider = "";
                 }
-                if (includeFast && provCounts.size() > 1) {
+                if ((includeFast && provCounts.size() > 1) || classicCount > 0) {
                     provScroll.setVisibility(View.VISIBLE);
                     provStrip.removeAllViews();
                     TextView allP = chipPill("All Sources", selectedFreeProvider.isEmpty());
                     allP.setOnClickListener(v -> { selectedFreeProvider = ""; run(); });
                     provStrip.addView(allP, lp);
+                    if (classicCount > 0) {
+                        TextView classicChip = chipPill("📺 Classic TV & Game Shows (" + classicCount + ")",
+                            "__CLASSIC_TV_GAMES__".equals(selectedFreeProvider));
+                        classicChip.setOnClickListener(v -> { selectedFreeProvider = "__CLASSIC_TV_GAMES__"; run(); });
+                        provStrip.addView(classicChip, lp);
+                    }
                     for (Map.Entry<String, Integer> pe : provCounts.entrySet()) {
                         TextView pChip = chipPill(pe.getKey() + " (" + pe.getValue() + ")",
                             pe.getKey().equals(selectedFreeProvider));
@@ -1348,10 +1358,15 @@ public class MainActivity extends Activity implements MobilePlayerController.Hos
 
                 visible.clear();
                 String q = freeSearchQuery.toLowerCase(Locale.ROOT).trim();
+                boolean filterClassic = "__CLASSIC_TV_GAMES__".equals(selectedFreeProvider);
                 for (MobileCatalogEngine.FreeChannel fc : countryPool) {
                     if (!selectedFreeLanguage.isEmpty() && !selectedFreeLanguage.equals(fc.language)) continue;
                     String pTag = fc.fastProvider.isEmpty() ? "Public / FTA" : fc.fastProvider;
-                    if (!selectedFreeProvider.isEmpty() && !selectedFreeProvider.equals(pTag)) continue;
+                    if (filterClassic) {
+                        if (!MobileCatalogEngine.isClassicTvOrGameShowFreeChannel(fc)) continue;
+                    } else if (!selectedFreeProvider.isEmpty() && !selectedFreeProvider.equals(pTag)) {
+                        continue;
+                    }
                     if (freeHideOffline && Boolean.FALSE.equals(engine.freeHealthMap.get(fc.url))) continue;
                     if (!q.isEmpty() && !fc.name.toLowerCase(Locale.ROOT).contains(q) && !pTag.toLowerCase(Locale.ROOT).contains(q)) continue;
                     visible.add(fc);
